@@ -1,0 +1,320 @@
+{{- $dbType := include "secure-mcp.toolsDb.type" . -}}
+{{- if and .Values.toolsDatabase.deploy (eq $dbType "postgres") }}
+{{- $fullname := include "secure-mcp.toolsDb.postgres.fullname" . -}}
+{{- $pg := .Values.toolsDatabase.postgres -}}
+{{- $table := default "tools" $pg.table -}}
+{{- $vecCol := default "embedding" $pg.vectorColumn -}}
+{{- $tlsOn := .Values.tls.enabled -}}
+{{- $pgCred := fromJson (include "secure-mcp.cred.postgres" .) -}}
+{{- $cv := default (dict) .Values.credentials.vault -}}
+{{- $useFileAuth := or (eq $pgCred.mode "vault") (eq $pgCred.mode "file") -}}
+{{- $useSecretRef := or (eq $pgCred.mode "existingSecret") (eq $pgCred.mode "fileContent") -}}
+{{- $useVaultAgent := and (eq $pgCred.mode "vault") $cv.agentInject -}}
+{{- $useVaultInit := and (eq $pgCred.mode "vault") (not $cv.agentInject) -}}
+{{- if eq $pgCred.mode "fileContent" }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "secure-mcp.toolsDb.postgres.secretName" . }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tools-postgres
+type: Opaque
+data:
+  {{ include "secure-mcp.toolsDb.postgres.secretKey" . }}: {{ $pgCred.fileContent | b64enc | quote }}
+---
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-init
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tools-postgres
+data:
+  {{- if $tlsOn }}
+  00-enforce-ssl.sh: |
+    #!/bin/sh
+    set -e
+    if [ -f "$PGDATA/pg_hba.conf" ]; then
+      sed -i '/^host /d' "$PGDATA/pg_hba.conf"
+      echo "hostssl all all 0.0.0.0/0 scram-sha-256" >> "$PGDATA/pg_hba.conf"
+      echo "hostssl all all ::0/0 scram-sha-256" >> "$PGDATA/pg_hba.conf"
+      echo "hostnossl all all 0.0.0.0/0 reject" >> "$PGDATA/pg_hba.conf"
+      echo "hostnossl all all ::0/0 reject" >> "$PGDATA/pg_hba.conf"
+    fi
+  {{- end }}
+  01-init-tools.sql: |
+    {{- if $pg.pgvector.enabled }}
+    -- Enable pgvector extension for semantic tool search
+    CREATE EXTENSION IF NOT EXISTS vector;
+    {{- end }}
+
+    CREATE TABLE IF NOT EXISTS {{ $table }} (
+      id SERIAL PRIMARY KEY,
+      name TEXT GENERATED ALWAYS AS (definition->'identity'->>'name') STORED UNIQUE,
+      definition JSONB NOT NULL,
+      {{- if $pg.pgvector.enabled }}
+      {{ $vecCol }} vector({{ int $pg.pgvector.dimensions }}),
+      {{- end }}
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_{{ $table }}_definition_gin
+      ON {{ $table }} USING GIN (definition);
+
+    {{- if and $pg.pgvector.enabled (ne (lower (default "hnsw" $pg.pgvector.indexType)) "none") }}
+    CREATE INDEX IF NOT EXISTS idx_{{ $table }}_{{ $vecCol }}_{{ lower (default "hnsw" $pg.pgvector.indexType) }}
+      ON {{ $table }} USING {{ lower (default "hnsw" $pg.pgvector.indexType) }} ({{ $vecCol }} {{ default "vector_cosine_ops" $pg.pgvector.distanceOps }});
+    {{- end }}
+
+    {{- range $pg.seedTools }}
+    INSERT INTO {{ $table }} (definition)
+    VALUES ($mcp_tool${{ mustToJson . }}$mcp_tool$::jsonb)
+    ON CONFLICT (name) DO UPDATE
+      SET definition = EXCLUDED.definition,
+          updated_at = NOW();
+    {{- end }}
+
+    {{- with $pg.extraInitSql }}
+    {{ . | nindent 4 }}
+    {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tools-postgres
+spec:
+  type: {{ $pg.service.type }}
+  ports:
+    - port: {{ int $pg.service.port }}
+      targetPort: postgres
+      protocol: TCP
+      name: {{ ternary "postgres-tls" "postgres" $tlsOn }}
+  selector:
+    {{- include "secure-mcp.toolsDb.postgres.selectorLabels" . | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tools-postgres
+spec:
+  serviceName: {{ $fullname }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "secure-mcp.toolsDb.postgres.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- if or $pg.podAnnotations $useVaultAgent }}
+      annotations:
+        {{- if $useVaultAgent }}
+        {{- include "secure-mcp.vault.agentAnnotations" (dict "root" . "secrets" (list $pgCred)) | nindent 8 }}
+        {{- end }}
+        {{- with $pg.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      labels:
+        {{- include "secure-mcp.toolsDb.postgres.selectorLabels" . | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "secure-mcp.serviceAccountName" . }}
+      {{- with $pg.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if or $tlsOn $useVaultInit }}
+      initContainers:
+        {{- if $tlsOn }}
+        - name: prepare-pg-tls
+          image: "{{ $pg.image.repository }}:{{ $pg.image.tag }}"
+          imagePullPolicy: {{ $pg.image.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              cp /tls-secret/tls.crt /tls-secret/tls.key /tls-secret/ca.crt /tls/
+              chown 999:999 /tls/tls.crt /tls/tls.key /tls/ca.crt 2>/dev/null || true
+              chmod 0600 /tls/tls.key
+              chmod 0644 /tls/tls.crt /tls/ca.crt
+          volumeMounts:
+            - name: tls-secret
+              mountPath: /tls-secret
+              readOnly: true
+            - name: tls
+              mountPath: /tls
+        {{- end }}
+        {{- if $useVaultInit }}
+        {{- include "secure-mcp.vault.fetchInitContainer" (dict "root" . "secrets" (list $pgCred) "exportTokenFile" false) | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: postgres
+          image: "{{ $pg.image.repository }}:{{ $pg.image.tag }}"
+          imagePullPolicy: {{ $pg.image.pullPolicy }}
+          {{- with $pg.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if and (eq $pgCred.mode "env") (ne $pgCred.envVar "POSTGRES_PASSWORD") }}
+          command:
+            - sh
+            - -c
+            - {{ printf "export POSTGRES_PASSWORD=\"${%s}\"; exec docker-entrypoint.sh postgres \"$@\"" $pgCred.envVar | quote }}
+            - --
+          {{- end }}
+          args:
+            - -p
+            - {{ int $pg.service.port | quote }}
+            {{- if $tlsOn }}
+            - -c
+            - ssl=on
+            - -c
+            - ssl_cert_file=/tls/tls.crt
+            - -c
+            - ssl_key_file=/tls/tls.key
+            - -c
+            - ssl_ca_file=/tls/ca.crt
+            - -c
+            - ssl_min_protocol_version=TLSv1.2
+            {{- end }}
+            {{- range $pg.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            - name: POSTGRES_USER
+              value: {{ $pg.auth.username | quote }}
+            {{- if $useFileAuth }}
+            - name: POSTGRES_PASSWORD_FILE
+              value: {{ $pgCred.filePath | quote }}
+            {{- else if $useSecretRef }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "secure-mcp.toolsDb.postgres.secretName" . }}
+                  key: {{ include "secure-mcp.toolsDb.postgres.secretKey" . }}
+            {{- end }}
+            - name: POSTGRES_DB
+              value: {{ $pg.auth.database | quote }}
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            {{- with $pg.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with $pg.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: postgres
+              containerPort: {{ int $pg.service.port }}
+              protocol: TCP
+          livenessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - {{ $pg.auth.username }}
+                - -d
+                - {{ $pg.auth.database }}
+                - -p
+                - {{ int $pg.service.port | quote }}
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - {{ $pg.auth.username }}
+                - -d
+                - {{ $pg.auth.database }}
+                - -p
+                - {{ int $pg.service.port | quote }}
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          {{- with $pg.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: init-scripts
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+            {{- if $tlsOn }}
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            {{- end }}
+            {{- if $useVaultInit }}
+            - name: vault-runtime-secrets
+              mountPath: /run/mcp-secrets
+              readOnly: true
+            {{- end }}
+            {{- with $pg.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      {{- with $pg.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $pg.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $pg.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumes:
+        - name: init-scripts
+          configMap:
+            name: {{ $fullname }}-init
+            defaultMode: 0755
+        {{- if not $pg.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        {{- if $tlsOn }}
+        - name: tls-secret
+          secret:
+            secretName: {{ include "secure-mcp.tls.toolsDbSecretName" . }}
+        - name: tls
+          emptyDir: {}
+        {{- end }}
+        {{- if $useVaultInit }}
+        {{- include "secure-mcp.vault.runtimeVolumes" . | nindent 8 }}
+        {{- end }}
+        {{- with $pg.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+  {{- if $pg.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          {{- toYaml $pg.persistence.accessModes | nindent 10 }}
+        {{- if $pg.persistence.storageClass }}
+        storageClassName: {{ $pg.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $pg.persistence.size | quote }}
+  {{- end }}
+{{- end }}

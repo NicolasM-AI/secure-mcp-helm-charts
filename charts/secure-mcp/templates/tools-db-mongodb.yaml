@@ -1,0 +1,279 @@
+{{- $dbType := include "secure-mcp.toolsDb.type" . -}}
+{{- if and .Values.toolsDatabase.deploy (eq $dbType "mongodb") }}
+{{- $fullname := include "secure-mcp.toolsDb.mongodb.fullname" . -}}
+{{- $mg := .Values.toolsDatabase.mongodb -}}
+{{- $tlsOn := .Values.tls.enabled -}}
+{{- $authOn := $mg.auth.enabled -}}
+{{- $mgCred := fromJson (include "secure-mcp.cred.mongodb" .) -}}
+{{- $cv := default (dict) .Values.credentials.vault -}}
+{{- $useFileAuth := and $authOn (or (eq $mgCred.mode "vault") (eq $mgCred.mode "file")) -}}
+{{- $useSecretRef := and $authOn (or (eq $mgCred.mode "existingSecret") (eq $mgCred.mode "fileContent")) -}}
+{{- $useVaultAgent := and $authOn (eq $mgCred.mode "vault") $cv.agentInject -}}
+{{- $useVaultInit := and $authOn (eq $mgCred.mode "vault") (not $cv.agentInject) -}}
+{{- if and $authOn (eq $mgCred.mode "fileContent") }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "secure-mcp.toolsDb.mongodb.secretName" . }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tools-mongodb
+type: Opaque
+data:
+  {{ include "secure-mcp.toolsDb.mongodb.secretKey" . }}: {{ $mgCred.fileContent | b64enc | quote }}
+---
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-init
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tools-mongodb
+data:
+  01-init-tools.js: |
+    const targetDb = db.getSiblingDB({{ $mg.auth.database | quote }});
+    const colName = {{ $mg.auth.collection | quote }};
+    if (!targetDb.getCollectionNames().includes(colName)) {
+      targetDb.createCollection(colName);
+    }
+    targetDb.getCollection(colName).createIndex({ "identity.name": 1 }, { unique: true, sparse: true });
+    {{- if $mg.seedTools }}
+    const seedTools = {{ mustToJson $mg.seedTools }};
+    for (const tool of seedTools) {
+      const name = tool.identity && tool.identity.name;
+      if (name) {
+        targetDb.getCollection(colName).updateOne(
+          { "identity.name": name },
+          { $set: tool },
+          { upsert: true }
+        );
+      } else {
+        targetDb.getCollection(colName).insertOne(tool);
+      }
+    }
+    {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tools-mongodb
+spec:
+  type: {{ $mg.service.type }}
+  ports:
+    - port: {{ int $mg.service.port }}
+      targetPort: mongodb
+      protocol: TCP
+      name: {{ ternary "mongodb-tls" "mongodb" $tlsOn }}
+  selector:
+    {{- include "secure-mcp.toolsDb.mongodb.selectorLabels" . | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tools-mongodb
+spec:
+  serviceName: {{ $fullname }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "secure-mcp.toolsDb.mongodb.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- if or $mg.podAnnotations $useVaultAgent }}
+      annotations:
+        {{- if $useVaultAgent }}
+        {{- include "secure-mcp.vault.agentAnnotations" (dict "root" . "secrets" (list $mgCred)) | nindent 8 }}
+        {{- end }}
+        {{- with $mg.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      labels:
+        {{- include "secure-mcp.toolsDb.mongodb.selectorLabels" . | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "secure-mcp.serviceAccountName" . }}
+      {{- with $mg.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $useVaultInit }}
+      initContainers:
+        {{- include "secure-mcp.vault.fetchInitContainer" (dict "root" . "secrets" (list $mgCred) "exportTokenFile" false) | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: mongodb
+          image: "{{ $mg.image.repository }}:{{ $mg.image.tag }}"
+          imagePullPolicy: {{ $mg.image.pullPolicy }}
+          {{- with $mg.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if and $authOn (eq $mgCred.mode "env") (ne $mgCred.envVar "MONGO_INITDB_ROOT_PASSWORD") }}
+          command:
+            - sh
+            - -c
+            - {{ printf "export MONGO_INITDB_ROOT_PASSWORD=\"${%s}\"; exec docker-entrypoint.sh mongod \"$@\"" $mgCred.envVar | quote }}
+            - --
+          {{- end }}
+          args:
+            - --port
+            - {{ int $mg.service.port | quote }}
+            - --bind_ip_all
+            {{- if $tlsOn }}
+            - --tlsMode
+            - requireTLS
+            - --tlsCertificateKeyFile
+            - /tls/combined.pem
+            - --tlsCAFile
+            - /tls/ca.crt
+            - --tlsAllowConnectionsWithoutCertificates
+            {{- end }}
+            {{- range $mg.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            - name: MONGO_INITDB_DATABASE
+              value: {{ $mg.auth.database | quote }}
+            {{- if $authOn }}
+            - name: MONGO_INITDB_ROOT_USERNAME
+              value: {{ $mg.auth.rootUsername | quote }}
+            {{- if $useFileAuth }}
+            - name: MONGO_INITDB_ROOT_PASSWORD_FILE
+              value: {{ $mgCred.filePath | quote }}
+            {{- else if $useSecretRef }}
+            - name: MONGO_INITDB_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "secure-mcp.toolsDb.mongodb.secretName" . }}
+                  key: {{ include "secure-mcp.toolsDb.mongodb.secretKey" . }}
+            {{- end }}
+            {{- end }}
+            {{- with $mg.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with $mg.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: mongodb
+              containerPort: {{ int $mg.service.port }}
+              protocol: TCP
+          livenessProbe:
+            exec:
+              command:
+                - mongosh
+                {{- if $tlsOn }}
+                - --tls
+                - --tlsCAFile
+                - /tls/ca.crt
+                - --host
+                - localhost
+                {{- end }}
+                - --port
+                - {{ int $mg.service.port | quote }}
+                - --quiet
+                - --eval
+                - "db.adminCommand('ping').ok"
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            exec:
+              command:
+                - mongosh
+                {{- if $tlsOn }}
+                - --tls
+                - --tlsCAFile
+                - /tls/ca.crt
+                - --host
+                - localhost
+                {{- end }}
+                - --port
+                - {{ int $mg.service.port | quote }}
+                - --quiet
+                - --eval
+                - "db.adminCommand('ping').ok"
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          {{- with $mg.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /data/db
+            - name: init-scripts
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+            {{- if $tlsOn }}
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            {{- end }}
+            {{- if $useVaultInit }}
+            - name: vault-runtime-secrets
+              mountPath: /run/mcp-secrets
+              readOnly: true
+            {{- end }}
+            {{- with $mg.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      {{- with $mg.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $mg.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $mg.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumes:
+        - name: init-scripts
+          configMap:
+            name: {{ $fullname }}-init
+        {{- if not $mg.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        {{- if $tlsOn }}
+        - name: tls
+          secret:
+            secretName: {{ include "secure-mcp.tls.toolsDbSecretName" . }}
+        {{- end }}
+        {{- if $useVaultInit }}
+        {{- include "secure-mcp.vault.runtimeVolumes" . | nindent 8 }}
+        {{- end }}
+        {{- with $mg.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+  {{- if $mg.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          {{- toYaml $mg.persistence.accessModes | nindent 10 }}
+        {{- if $mg.persistence.storageClass }}
+        storageClassName: {{ $mg.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $mg.persistence.size | quote }}
+  {{- end }}
+{{- end }}

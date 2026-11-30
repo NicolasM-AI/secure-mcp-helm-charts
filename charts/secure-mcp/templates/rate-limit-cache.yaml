@@ -1,0 +1,247 @@
+{{- if .Values.rateLimitCache.enabled }}
+{{- $provider := include "secure-mcp.rateLimitCache.provider" . -}}
+{{- $fullname := include "secure-mcp.rateLimitCache.fullname" . -}}
+{{- $cli := include "secure-mcp.rateLimitCache.cli" . -}}
+{{- $serverBin := include "secure-mcp.rateLimitCache.serverBin" . -}}
+{{- $tlsOn := .Values.tls.enabled -}}
+{{- $port := int .Values.rateLimitCache.service.port -}}
+{{- $authOn := .Values.rateLimitCache.auth.enabled -}}
+{{- $rlCred := fromJson (include "secure-mcp.cred.rateLimitCache" .) -}}
+{{- $cv := default (dict) .Values.credentials.vault -}}
+{{- $useFileAuth := and $authOn (or (eq $rlCred.mode "vault") (eq $rlCred.mode "file")) -}}
+{{- $useSecretRef := and $authOn (or (eq $rlCred.mode "existingSecret") (eq $rlCred.mode "fileContent")) -}}
+{{- $useVaultAgent := and $authOn (eq $rlCred.mode "vault") $cv.agentInject -}}
+{{- $useVaultInit := and $authOn (eq $rlCred.mode "vault") (not $cv.agentInject) -}}
+{{- $authEnvExpr := ternary (printf "$(tr -d '\\r\\n' < '%s')" $rlCred.filePath) (printf "$%s" $rlCred.envVar) $useFileAuth -}}
+{{- if and $authOn (eq $rlCred.mode "fileContent") }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "secure-mcp.rateLimitCache.secretName" . }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rate-limit-cache
+type: Opaque
+data:
+  {{ include "secure-mcp.rateLimitCache.secretKey" . }}: {{ $rlCred.fileContent | b64enc | quote }}
+---
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rate-limit-cache
+spec:
+  type: {{ .Values.rateLimitCache.service.type }}
+  ports:
+    - port: {{ $port }}
+      targetPort: cache
+      protocol: TCP
+      name: {{ ternary "cache-tls" "cache" $tlsOn }}
+  selector:
+    {{- include "secure-mcp.rateLimitCache.selectorLabels" . | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rate-limit-cache
+    secure-mcp.io/cache-provider: {{ $provider }}
+spec:
+  serviceName: {{ $fullname }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "secure-mcp.rateLimitCache.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- if or .Values.rateLimitCache.podAnnotations $useVaultAgent }}
+      annotations:
+        {{- if $useVaultAgent }}
+        {{- include "secure-mcp.vault.agentAnnotations" (dict "root" . "secrets" (list $rlCred)) | nindent 8 }}
+        {{- end }}
+        {{- with .Values.rateLimitCache.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      labels:
+        {{- include "secure-mcp.rateLimitCache.selectorLabels" . | nindent 8 }}
+        secure-mcp.io/cache-provider: {{ $provider }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "secure-mcp.serviceAccountName" . }}
+      {{- with .Values.rateLimitCache.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $useVaultInit }}
+      initContainers:
+        {{- include "secure-mcp.vault.fetchInitContainer" (dict "root" . "secrets" (list $rlCred) "exportTokenFile" false) | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: {{ $provider }}
+          image: {{ include "secure-mcp.rateLimitCache.image" . | quote }}
+          imagePullPolicy: {{ .Values.rateLimitCache.image.pullPolicy }}
+          {{- with .Values.rateLimitCache.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          command:
+            - sh
+            - -c
+            - |
+              {{- if $useFileAuth }}
+              RL_CACHE_PASS="$(tr -d '\r\n' < {{ $rlCred.filePath | quote }})"
+              {{- end }}
+              exec {{ $serverBin }} \
+                --dir /data \
+                {{- if .Values.rateLimitCache.persistence.enabled }}
+                --appendonly yes \
+                {{- else }}
+                --save "" --appendonly no \
+                {{- end }}
+                {{- if $useFileAuth }}
+                --requirepass "$RL_CACHE_PASS" \
+                {{- else if $authOn }}
+                --requirepass "${{ $rlCred.envVar }}" \
+                {{- end }}
+                {{- range .Values.rateLimitCache.extraArgs }}
+                {{ . | quote }} \
+                {{- end }}
+                {{- if $tlsOn }}
+                --port 0 \
+                --tls-port {{ $port }} \
+                --tls-cert-file /tls/tls.crt \
+                --tls-key-file /tls/tls.key \
+                --tls-ca-cert-file /tls/ca.crt \
+                --tls-auth-clients optional
+                {{- else }}
+                --port {{ $port }}
+                {{- end }}
+          {{- if or $useSecretRef .Values.rateLimitCache.extraEnv }}
+          env:
+            {{- if $useSecretRef }}
+            - name: {{ $rlCred.envVar }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "secure-mcp.rateLimitCache.secretName" . }}
+                  key: {{ include "secure-mcp.rateLimitCache.secretKey" . }}
+            {{- end }}
+            {{- with .Values.rateLimitCache.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          {{- with .Values.rateLimitCache.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: cache
+              containerPort: {{ $port }}
+              protocol: TCP
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                {{- if and $authOn $tlsOn }}
+                - REDISCLI_AUTH="{{ $authEnvExpr }}" {{ $cli }} --tls --cacert /tls/ca.crt -h 127.0.0.1 -p {{ $port }} ping | grep -q PONG
+                {{- else if $tlsOn }}
+                - {{ $cli }} --tls --cacert /tls/ca.crt -h 127.0.0.1 -p {{ $port }} ping | grep -q PONG
+                {{- else if $authOn }}
+                - REDISCLI_AUTH="{{ $authEnvExpr }}" {{ $cli }} -p {{ $port }} ping | grep -q PONG
+                {{- else }}
+                - {{ $cli }} -p {{ $port }} ping | grep -q PONG
+                {{- end }}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                {{- if and $authOn $tlsOn }}
+                - REDISCLI_AUTH="{{ $authEnvExpr }}" {{ $cli }} --tls --cacert /tls/ca.crt -h 127.0.0.1 -p {{ $port }} ping | grep -q PONG
+                {{- else if $tlsOn }}
+                - {{ $cli }} --tls --cacert /tls/ca.crt -h 127.0.0.1 -p {{ $port }} ping | grep -q PONG
+                {{- else if $authOn }}
+                - REDISCLI_AUTH="{{ $authEnvExpr }}" {{ $cli }} -p {{ $port }} ping | grep -q PONG
+                {{- else }}
+                - {{ $cli }} -p {{ $port }} ping | grep -q PONG
+                {{- end }}
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+          {{- with .Values.rateLimitCache.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            {{- if $tlsOn }}
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            {{- end }}
+            {{- if $useVaultInit }}
+            - name: vault-runtime-secrets
+              mountPath: /run/mcp-secrets
+              readOnly: true
+            {{- end }}
+            {{- with .Values.rateLimitCache.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      {{- with .Values.rateLimitCache.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.rateLimitCache.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.rateLimitCache.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if or (not .Values.rateLimitCache.persistence.enabled) $tlsOn $useVaultInit .Values.rateLimitCache.extraVolumes }}
+      volumes:
+        {{- if not .Values.rateLimitCache.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        {{- if $tlsOn }}
+        - name: tls
+          secret:
+            secretName: {{ include "secure-mcp.tls.rateLimitCacheSecretName" . }}
+        {{- end }}
+        {{- if $useVaultInit }}
+        {{- include "secure-mcp.vault.runtimeVolumes" . | nindent 8 }}
+        {{- end }}
+        {{- with .Values.rateLimitCache.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+  {{- if .Values.rateLimitCache.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          {{- toYaml .Values.rateLimitCache.persistence.accessModes | nindent 10 }}
+        {{- if .Values.rateLimitCache.persistence.storageClass }}
+        storageClassName: {{ .Values.rateLimitCache.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.rateLimitCache.persistence.size | quote }}
+  {{- end }}
+{{- end }}

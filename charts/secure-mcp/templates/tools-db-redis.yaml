@@ -1,0 +1,293 @@
+{{- $dbType := include "secure-mcp.toolsDb.type" . -}}
+{{- if and .Values.toolsDatabase.deploy (eq $dbType "redis") }}
+{{- $fullname := include "secure-mcp.toolsDb.redis.fullname" . -}}
+{{- $rd := .Values.toolsDatabase.redis -}}
+{{- $tlsOn := .Values.tls.enabled -}}
+{{- $port := int $rd.service.port -}}
+{{- $authOn := $rd.auth.enabled -}}
+{{- $rdCred := fromJson (include "secure-mcp.cred.toolsRedis" .) -}}
+{{- $cv := default (dict) .Values.credentials.vault -}}
+{{- $useFileAuth := and $authOn (or (eq $rdCred.mode "vault") (eq $rdCred.mode "file")) -}}
+{{- $useSecretRef := and $authOn (or (eq $rdCred.mode "existingSecret") (eq $rdCred.mode "fileContent")) -}}
+{{- $useVaultAgent := and $authOn (eq $rdCred.mode "vault") $cv.agentInject -}}
+{{- $useVaultInit := and $authOn (eq $rdCred.mode "vault") (not $cv.agentInject) -}}
+{{- $authEnvExpr := ternary (printf "$(tr -d '\\r\\n' < '%s')" $rdCred.filePath) (printf "$%s" $rdCred.envVar) $useFileAuth -}}
+{{- if and $authOn (eq $rdCred.mode "fileContent") }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "secure-mcp.toolsDb.redis.secretName" . }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tools-redis
+type: Opaque
+data:
+  {{ include "secure-mcp.toolsDb.redis.secretKey" . }}: {{ $rdCred.fileContent | b64enc | quote }}
+---
+{{- end }}
+{{- if $rd.seedTools }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-seed
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tools-redis
+data:
+  tools.json: |
+    {{ dict "tools" $rd.seedTools | mustToPrettyJson | nindent 4 }}
+---
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tools-redis
+spec:
+  type: {{ $rd.service.type }}
+  ports:
+    - port: {{ $port }}
+      targetPort: redis
+      protocol: TCP
+      name: {{ ternary "redis-tls" "redis" $tlsOn }}
+  selector:
+    {{- include "secure-mcp.toolsDb.redis.selectorLabels" . | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tools-redis
+spec:
+  serviceName: {{ $fullname }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "secure-mcp.toolsDb.redis.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- if or $rd.podAnnotations $useVaultAgent }}
+      annotations:
+        {{- if $useVaultAgent }}
+        {{- include "secure-mcp.vault.agentAnnotations" (dict "root" . "secrets" (list $rdCred)) | nindent 8 }}
+        {{- end }}
+        {{- with $rd.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      labels:
+        {{- include "secure-mcp.toolsDb.redis.selectorLabels" . | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "secure-mcp.serviceAccountName" . }}
+      {{- with $rd.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $useVaultInit }}
+      initContainers:
+        {{- include "secure-mcp.vault.fetchInitContainer" (dict "root" . "secrets" (list $rdCred) "exportTokenFile" false) | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: redis
+          image: "{{ $rd.image.repository }}:{{ $rd.image.tag }}"
+          imagePullPolicy: {{ $rd.image.pullPolicy }}
+          {{- with $rd.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          command:
+            - sh
+            - -c
+            - |
+              {{- if $useFileAuth }}
+              TOOLS_REDIS_PASS="$(tr -d '\r\n' < {{ $rdCred.filePath | quote }})"
+              {{- end }}
+              exec redis-server \
+                --dir /data \
+                {{- if $rd.persistence.enabled }}
+                --appendonly yes \
+                {{- else }}
+                --save "" --appendonly no \
+                {{- end }}
+                {{- if $useFileAuth }}
+                --requirepass "$TOOLS_REDIS_PASS" \
+                {{- else if $authOn }}
+                --requirepass "${{ $rdCred.envVar }}" \
+                {{- end }}
+                {{- range $rd.extraArgs }}
+                {{ . | quote }} \
+                {{- end }}
+                {{- if $tlsOn }}
+                --port 0 \
+                --tls-port {{ $port }} \
+                --tls-cert-file /tls/tls.crt \
+                --tls-key-file /tls/tls.key \
+                --tls-ca-cert-file /tls/ca.crt \
+                --tls-auth-clients optional
+                {{- else }}
+                --port {{ $port }}
+                {{- end }}
+          {{- if or $useSecretRef $rd.extraEnv }}
+          env:
+            {{- if $useSecretRef }}
+            - name: {{ $rdCred.envVar }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "secure-mcp.toolsDb.redis.secretName" . }}
+                  key: {{ include "secure-mcp.toolsDb.redis.secretKey" . }}
+            {{- end }}
+            {{- with $rd.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          {{- with $rd.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if $rd.seedTools }}
+          lifecycle:
+            postStart:
+              exec:
+                command:
+                  - sh
+                  - -c
+                  - |
+                    i=0
+                    {{- $tlsFlags := ternary "--tls --cacert /tls/ca.crt -h 127.0.0.1" "" $tlsOn }}
+                    while [ "$i" -lt 30 ]; do
+                      {{- if $authOn }}
+                      if REDISCLI_AUTH="{{ $authEnvExpr }}" redis-cli {{ $tlsFlags }} -p {{ $port }} ping 2>/dev/null | grep -q PONG; then
+                        REDISCLI_AUTH="{{ $authEnvExpr }}" redis-cli {{ $tlsFlags }} -p {{ $port }} -n {{ int $rd.database }} -x SET {{ default "tools" $rd.collection | quote }} < /seed/tools.json >/dev/null
+                        exit 0
+                      fi
+                      {{- else }}
+                      if redis-cli {{ $tlsFlags }} -p {{ $port }} ping 2>/dev/null | grep -q PONG; then
+                        redis-cli {{ $tlsFlags }} -p {{ $port }} -n {{ int $rd.database }} -x SET {{ default "tools" $rd.collection | quote }} < /seed/tools.json >/dev/null
+                        exit 0
+                      fi
+                      {{- end }}
+                      i=$((i + 1))
+                      sleep 1
+                    done
+          {{- end }}
+          ports:
+            - name: redis
+              containerPort: {{ $port }}
+              protocol: TCP
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                {{- if and $authOn $tlsOn }}
+                - REDISCLI_AUTH="{{ $authEnvExpr }}" redis-cli --tls --cacert /tls/ca.crt -h 127.0.0.1 -p {{ $port }} ping | grep -q PONG
+                {{- else if $tlsOn }}
+                - redis-cli --tls --cacert /tls/ca.crt -h 127.0.0.1 -p {{ $port }} ping | grep -q PONG
+                {{- else if $authOn }}
+                - REDISCLI_AUTH="{{ $authEnvExpr }}" redis-cli -p {{ $port }} ping | grep -q PONG
+                {{- else }}
+                - redis-cli -p {{ $port }} ping | grep -q PONG
+                {{- end }}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                {{- if and $authOn $tlsOn }}
+                - REDISCLI_AUTH="{{ $authEnvExpr }}" redis-cli --tls --cacert /tls/ca.crt -h 127.0.0.1 -p {{ $port }} ping | grep -q PONG
+                {{- else if $tlsOn }}
+                - redis-cli --tls --cacert /tls/ca.crt -h 127.0.0.1 -p {{ $port }} ping | grep -q PONG
+                {{- else if $authOn }}
+                - REDISCLI_AUTH="{{ $authEnvExpr }}" redis-cli -p {{ $port }} ping | grep -q PONG
+                {{- else }}
+                - redis-cli -p {{ $port }} ping | grep -q PONG
+                {{- end }}
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+          {{- with $rd.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            {{- if $rd.seedTools }}
+            - name: seed-tools
+              mountPath: /seed
+              readOnly: true
+            {{- end }}
+            {{- if $tlsOn }}
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            {{- end }}
+            {{- if $useVaultInit }}
+            - name: vault-runtime-secrets
+              mountPath: /run/mcp-secrets
+              readOnly: true
+            {{- end }}
+            {{- with $rd.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      {{- with $rd.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $rd.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $rd.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if or (not $rd.persistence.enabled) $rd.seedTools $tlsOn $useVaultInit $rd.extraVolumes }}
+      volumes:
+        {{- if not $rd.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        {{- if $rd.seedTools }}
+        - name: seed-tools
+          configMap:
+            name: {{ $fullname }}-seed
+        {{- end }}
+        {{- if $tlsOn }}
+        - name: tls
+          secret:
+            secretName: {{ include "secure-mcp.tls.toolsDbSecretName" . }}
+        {{- end }}
+        {{- if $useVaultInit }}
+        {{- include "secure-mcp.vault.runtimeVolumes" . | nindent 8 }}
+        {{- end }}
+        {{- with $rd.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+  {{- if $rd.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          {{- toYaml $rd.persistence.accessModes | nindent 10 }}
+        {{- if $rd.persistence.storageClass }}
+        storageClassName: {{ $rd.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $rd.persistence.size | quote }}
+  {{- end }}
+{{- end }}

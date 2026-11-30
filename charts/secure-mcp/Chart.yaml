@@ -1,0 +1,24 @@
+apiVersion: v2
+name: secure-mcp
+description: >-
+  Helm chart for deploying the Secure MCP Universal API Proxy & Tool Registry server,
+  with optional pods for Redis/Valkey rate-limiting cache, PostgreSQL (with pgvector),
+  MongoDB, or Redis tools database, and HashiCorp Vault secret manager.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - mcp
+  - fastmcp
+  - api-proxy
+  - rate-limiting
+  - redis
+  - valkey
+  - postgresql
+  - pgvector
+  - mongodb
+  - vault
+maintainers:
+  - name: Nicolas MERIC
+    email: nicolas@harryandlisa.ai
+

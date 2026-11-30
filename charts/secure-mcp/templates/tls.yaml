@@ -1,0 +1,130 @@
+{{- if and .Values.tls.enabled .Values.tls.autoGenerate }}
+{{- $ns := .Release.Namespace -}}
+{{- $caDays := int (default 3650 .Values.tls.caValidityDays) -}}
+{{- $certDays := int (default 365 .Values.tls.certValidityDays) -}}
+{{- $ca := genCA (printf "%s-cluster-ca" (include "secure-mcp.fullname" .)) $caDays -}}
+{{- $dbType := include "secure-mcp.toolsDb.type" . -}}
+{{- $deployObsCache := include "secure-mcp.observabilityCache.shouldDeploy" . -}}
+
+{{- if not .Values.tls.caExistingSecret }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "secure-mcp.tls.caSecretName" . }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tls-ca
+type: Opaque
+data:
+  ca.crt: {{ $ca.Cert | b64enc | quote }}
+{{- end }}
+
+{{- if not .Values.tls.serverExistingSecret }}
+{{- $srvSvc := include "secure-mcp.fullname" . -}}
+{{- $srvAlt := list $srvSvc (printf "%s.%s" $srvSvc $ns) (printf "%s.%s.svc" $srvSvc $ns) (printf "%s.%s.svc.cluster.local" $srvSvc $ns) "localhost" -}}
+{{- range .Values.ingress.hosts }}
+{{- if .host }}
+{{- $srvAlt = append $srvAlt .host -}}
+{{- end }}
+{{- end }}
+{{- $srvCert := genSignedCert $srvSvc (list "127.0.0.1") $srvAlt $certDays $ca }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "secure-mcp.tls.serverSecretName" . }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+type: kubernetes.io/tls
+data:
+  tls.crt: {{ $srvCert.Cert | b64enc | quote }}
+  tls.key: {{ $srvCert.Key | b64enc | quote }}
+  ca.crt: {{ $ca.Cert | b64enc | quote }}
+{{- end }}
+
+{{- if and .Values.rateLimitCache.enabled (not .Values.tls.rateLimitCacheExistingSecret) }}
+{{- $rlSvc := include "secure-mcp.rateLimitCache.fullname" . -}}
+{{- $rlAlt := list $rlSvc (printf "%s.%s" $rlSvc $ns) (printf "%s.%s.svc" $rlSvc $ns) (printf "%s.%s.svc.cluster.local" $rlSvc $ns) "localhost" -}}
+{{- $rlCert := genSignedCert $rlSvc (list "127.0.0.1") $rlAlt $certDays $ca }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "secure-mcp.tls.rateLimitCacheSecretName" . }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rate-limit-cache
+type: kubernetes.io/tls
+data:
+  tls.crt: {{ $rlCert.Cert | b64enc | quote }}
+  tls.key: {{ $rlCert.Key | b64enc | quote }}
+  ca.crt: {{ $ca.Cert | b64enc | quote }}
+{{- end }}
+
+{{- if and $deployObsCache (not .Values.tls.observabilityCacheExistingSecret) }}
+{{- $obsSvc := include "secure-mcp.observabilityCache.fullname" . -}}
+{{- $obsAlt := list $obsSvc (printf "%s.%s" $obsSvc $ns) (printf "%s.%s.svc" $obsSvc $ns) (printf "%s.%s.svc.cluster.local" $obsSvc $ns) "localhost" -}}
+{{- $obsCert := genSignedCert $obsSvc (list "127.0.0.1") $obsAlt $certDays $ca }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "secure-mcp.tls.observabilityCacheSecretName" . }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: observability-cache
+type: kubernetes.io/tls
+data:
+  tls.crt: {{ $obsCert.Cert | b64enc | quote }}
+  tls.key: {{ $obsCert.Key | b64enc | quote }}
+  ca.crt: {{ $ca.Cert | b64enc | quote }}
+{{- end }}
+
+{{- if and .Values.toolsDatabase.deploy (has $dbType (list "postgres" "mongodb" "redis")) (not .Values.tls.toolsDatabaseExistingSecret) }}
+{{- $dbSvc := "" -}}
+{{- if eq $dbType "postgres" -}}
+{{- $dbSvc = include "secure-mcp.toolsDb.postgres.fullname" . -}}
+{{- else if eq $dbType "mongodb" -}}
+{{- $dbSvc = include "secure-mcp.toolsDb.mongodb.fullname" . -}}
+{{- else -}}
+{{- $dbSvc = include "secure-mcp.toolsDb.redis.fullname" . -}}
+{{- end -}}
+{{- $dbAlt := list $dbSvc (printf "%s.%s" $dbSvc $ns) (printf "%s.%s.svc" $dbSvc $ns) (printf "%s.%s.svc.cluster.local" $dbSvc $ns) "localhost" -}}
+{{- $dbCert := genSignedCert $dbSvc (list "127.0.0.1") $dbAlt $certDays $ca }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "secure-mcp.tls.toolsDbSecretName" . }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tools-db-tls
+type: kubernetes.io/tls
+data:
+  tls.crt: {{ $dbCert.Cert | b64enc | quote }}
+  tls.key: {{ $dbCert.Key | b64enc | quote }}
+  ca.crt: {{ $ca.Cert | b64enc | quote }}
+  combined.pem: {{ printf "%s\n%s" $dbCert.Cert $dbCert.Key | b64enc | quote }}
+{{- end }}
+
+{{- if and .Values.vault.enabled (not .Values.tls.vaultExistingSecret) }}
+{{- $vaultSvc := include "secure-mcp.vault.fullname" . -}}
+{{- $vaultAlt := list $vaultSvc (printf "%s.%s" $vaultSvc $ns) (printf "%s.%s.svc" $vaultSvc $ns) (printf "%s.%s.svc.cluster.local" $vaultSvc $ns) "localhost" -}}
+{{- $vaultCert := genSignedCert $vaultSvc (list "127.0.0.1") $vaultAlt $certDays $ca }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "secure-mcp.tls.vaultSecretName" . }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: vault
+type: kubernetes.io/tls
+data:
+  tls.crt: {{ $vaultCert.Cert | b64enc | quote }}
+  tls.key: {{ $vaultCert.Key | b64enc | quote }}
+  ca.crt: {{ $ca.Cert | b64enc | quote }}
+{{- end }}
+{{- end }}

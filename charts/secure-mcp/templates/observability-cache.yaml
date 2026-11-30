@@ -1,0 +1,247 @@
+{{- if include "secure-mcp.observabilityCache.shouldDeploy" . }}
+{{- $provider := include "secure-mcp.observabilityCache.provider" . -}}
+{{- $fullname := include "secure-mcp.observabilityCache.fullname" . -}}
+{{- $cli := include "secure-mcp.observabilityCache.cli" . -}}
+{{- $serverBin := include "secure-mcp.observabilityCache.serverBin" . -}}
+{{- $tlsOn := .Values.tls.enabled -}}
+{{- $port := int .Values.observabilityCache.service.port -}}
+{{- $authOn := .Values.observabilityCache.auth.enabled -}}
+{{- $obsCred := fromJson (include "secure-mcp.cred.observabilityCache" .) -}}
+{{- $cv := default (dict) .Values.credentials.vault -}}
+{{- $useFileAuth := and $authOn (or (eq $obsCred.mode "vault") (eq $obsCred.mode "file")) -}}
+{{- $useSecretRef := and $authOn (or (eq $obsCred.mode "existingSecret") (eq $obsCred.mode "fileContent")) -}}
+{{- $useVaultAgent := and $authOn (eq $obsCred.mode "vault") $cv.agentInject -}}
+{{- $useVaultInit := and $authOn (eq $obsCred.mode "vault") (not $cv.agentInject) -}}
+{{- $authEnvExpr := ternary (printf "$(tr -d '\\r\\n' < '%s')" $obsCred.filePath) (printf "$%s" $obsCred.envVar) $useFileAuth -}}
+{{- if and $authOn (eq $obsCred.mode "fileContent") }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "secure-mcp.observabilityCache.secretName" . }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: observability-cache
+type: Opaque
+data:
+  {{ include "secure-mcp.observabilityCache.secretKey" . }}: {{ $obsCred.fileContent | b64enc | quote }}
+---
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: observability-cache
+spec:
+  type: {{ .Values.observabilityCache.service.type }}
+  ports:
+    - port: {{ $port }}
+      targetPort: obs-cache
+      protocol: TCP
+      name: {{ ternary "obs-cache-tls" "obs-cache" $tlsOn }}
+  selector:
+    {{- include "secure-mcp.observabilityCache.selectorLabels" . | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: observability-cache
+    secure-mcp.io/cache-provider: {{ $provider }}
+spec:
+  serviceName: {{ $fullname }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "secure-mcp.observabilityCache.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- if or .Values.observabilityCache.podAnnotations $useVaultAgent }}
+      annotations:
+        {{- if $useVaultAgent }}
+        {{- include "secure-mcp.vault.agentAnnotations" (dict "root" . "secrets" (list $obsCred)) | nindent 8 }}
+        {{- end }}
+        {{- with .Values.observabilityCache.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      labels:
+        {{- include "secure-mcp.observabilityCache.selectorLabels" . | nindent 8 }}
+        secure-mcp.io/cache-provider: {{ $provider }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "secure-mcp.serviceAccountName" . }}
+      {{- with .Values.observabilityCache.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $useVaultInit }}
+      initContainers:
+        {{- include "secure-mcp.vault.fetchInitContainer" (dict "root" . "secrets" (list $obsCred) "exportTokenFile" false) | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: {{ $provider }}
+          image: {{ include "secure-mcp.observabilityCache.image" . | quote }}
+          imagePullPolicy: {{ .Values.observabilityCache.image.pullPolicy }}
+          {{- with .Values.observabilityCache.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          command:
+            - sh
+            - -c
+            - |
+              {{- if $useFileAuth }}
+              OBS_CACHE_PASS="$(tr -d '\r\n' < {{ $obsCred.filePath | quote }})"
+              {{- end }}
+              exec {{ $serverBin }} \
+                --dir /data \
+                {{- if .Values.observabilityCache.persistence.enabled }}
+                --appendonly yes \
+                {{- else }}
+                --save "" --appendonly no \
+                {{- end }}
+                {{- if $useFileAuth }}
+                --requirepass "$OBS_CACHE_PASS" \
+                {{- else if $authOn }}
+                --requirepass "${{ $obsCred.envVar }}" \
+                {{- end }}
+                {{- range .Values.observabilityCache.extraArgs }}
+                {{ . | quote }} \
+                {{- end }}
+                {{- if $tlsOn }}
+                --port 0 \
+                --tls-port {{ $port }} \
+                --tls-cert-file /tls/tls.crt \
+                --tls-key-file /tls/tls.key \
+                --tls-ca-cert-file /tls/ca.crt \
+                --tls-auth-clients optional
+                {{- else }}
+                --port {{ $port }}
+                {{- end }}
+          {{- if or $useSecretRef .Values.observabilityCache.extraEnv }}
+          env:
+            {{- if $useSecretRef }}
+            - name: {{ $obsCred.envVar }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "secure-mcp.observabilityCache.secretName" . }}
+                  key: {{ include "secure-mcp.observabilityCache.secretKey" . }}
+            {{- end }}
+            {{- with .Values.observabilityCache.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          {{- with .Values.observabilityCache.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: obs-cache
+              containerPort: {{ $port }}
+              protocol: TCP
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                {{- if and $authOn $tlsOn }}
+                - REDISCLI_AUTH="{{ $authEnvExpr }}" {{ $cli }} --tls --cacert /tls/ca.crt -h 127.0.0.1 -p {{ $port }} ping | grep -q PONG
+                {{- else if $tlsOn }}
+                - {{ $cli }} --tls --cacert /tls/ca.crt -h 127.0.0.1 -p {{ $port }} ping | grep -q PONG
+                {{- else if $authOn }}
+                - REDISCLI_AUTH="{{ $authEnvExpr }}" {{ $cli }} -p {{ $port }} ping | grep -q PONG
+                {{- else }}
+                - {{ $cli }} -p {{ $port }} ping | grep -q PONG
+                {{- end }}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                {{- if and $authOn $tlsOn }}
+                - REDISCLI_AUTH="{{ $authEnvExpr }}" {{ $cli }} --tls --cacert /tls/ca.crt -h 127.0.0.1 -p {{ $port }} ping | grep -q PONG
+                {{- else if $tlsOn }}
+                - {{ $cli }} --tls --cacert /tls/ca.crt -h 127.0.0.1 -p {{ $port }} ping | grep -q PONG
+                {{- else if $authOn }}
+                - REDISCLI_AUTH="{{ $authEnvExpr }}" {{ $cli }} -p {{ $port }} ping | grep -q PONG
+                {{- else }}
+                - {{ $cli }} -p {{ $port }} ping | grep -q PONG
+                {{- end }}
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+          {{- with .Values.observabilityCache.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            {{- if $tlsOn }}
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            {{- end }}
+            {{- if $useVaultInit }}
+            - name: vault-runtime-secrets
+              mountPath: /run/mcp-secrets
+              readOnly: true
+            {{- end }}
+            {{- with .Values.observabilityCache.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      {{- with .Values.observabilityCache.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.observabilityCache.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.observabilityCache.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if or (not .Values.observabilityCache.persistence.enabled) $tlsOn $useVaultInit .Values.observabilityCache.extraVolumes }}
+      volumes:
+        {{- if not .Values.observabilityCache.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        {{- if $tlsOn }}
+        - name: tls
+          secret:
+            secretName: {{ include "secure-mcp.tls.observabilityCacheSecretName" . }}
+        {{- end }}
+        {{- if $useVaultInit }}
+        {{- include "secure-mcp.vault.runtimeVolumes" . | nindent 8 }}
+        {{- end }}
+        {{- with .Values.observabilityCache.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+  {{- if .Values.observabilityCache.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          {{- toYaml .Values.observabilityCache.persistence.accessModes | nindent 10 }}
+        {{- if .Values.observabilityCache.persistence.storageClass }}
+        storageClassName: {{ .Values.observabilityCache.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.observabilityCache.persistence.size | quote }}
+  {{- end }}
+{{- end }}

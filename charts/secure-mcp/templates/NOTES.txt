@@ -1,0 +1,56 @@
+{{- include "secure-mcp.validateNoCleartextPasswords" . -}}
+{{- $dbType := include "secure-mcp.toolsDb.type" . -}}
+{{- $smProvider := include "secure-mcp.secretManager.provider" . -}}
+{{- $deployObsCache := include "secure-mcp.observabilityCache.shouldDeploy" . -}}
+{{- $tlsOn := .Values.tls.enabled -}}
+{{- $httpScheme := ternary "https" "http" $tlsOn -}}
+{{- $endpointPath := ternary "/sse" "/mcp" (eq .Values.server.transport "sse") -}}
+{{- $rlCred := fromJson (include "secure-mcp.cred.rateLimitCache" .) -}}
+{{- $obsCred := fromJson (include "secure-mcp.cred.observabilityCache" .) -}}
+Secure MCP Server has been deployed (Zero-Cleartext Credential Enforcement: ACTIVE)!
+
+1. Topology & Credential Source Summary (End-to-End TLS/HTTPS: {{ ternary "ENABLED" "DISABLED" $tlsOn }}):
+   - Server Service:       {{ $httpScheme }}://{{ include "secure-mcp.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ int .Values.service.port }}{{ $endpointPath }} (transport={{ .Values.server.transport }})
+   {{- if .Values.rateLimitCache.enabled }}
+   - Rate-Limit Cache:     Deployed {{ include "secure-mcp.rateLimitCache.provider" . }} pod ({{ include "secure-mcp.rateLimitCache.fullname" . }}:{{ int .Values.rateLimitCache.service.port }}, tls={{ $tlsOn }}, authSource={{ $rlCred.mode }})
+   {{- else if .Values.rateLimitCache.externalUrl }}
+   - Rate-Limit Cache:     External ({{ include "secure-mcp.redactUrl" .Values.rateLimitCache.externalUrl }})
+   {{- else }}
+   - Rate-Limit Cache:     In-memory (MemoryStore)
+   {{- end }}
+   {{- if $deployObsCache }}
+   - Observability Cache:  Deployed separate {{ include "secure-mcp.observabilityCache.provider" . }} pod ({{ include "secure-mcp.observabilityCache.fullname" . }}:{{ int .Values.observabilityCache.service.port }}, tls={{ $tlsOn }}, authSource={{ $obsCred.mode }})
+   {{- else if .Values.observabilityCache.externalUrl }}
+   - Observability Cache:  External ({{ include "secure-mcp.redactUrl" .Values.observabilityCache.externalUrl }})
+   {{- else if .Values.observability.enabled }}
+   - Observability Cache:  In-memory (ObservabilityDatabase)
+   {{- else }}
+   - Observability:        Disabled
+   {{- end }}
+   {{- if and .Values.toolsDatabase.deploy (eq $dbType "postgres") }}
+   {{- $pgCred := fromJson (include "secure-mcp.cred.postgres" .) }}
+   - Tools Database:       Deployed PostgreSQL pod ({{ include "secure-mcp.toolsDb.postgres.fullname" . }}:{{ int .Values.toolsDatabase.postgres.service.port }}, pgvector={{ .Values.toolsDatabase.postgres.pgvector.enabled }}, ssl={{ $tlsOn }}, authSource={{ $pgCred.mode }})
+   {{- else if and .Values.toolsDatabase.deploy (eq $dbType "mongodb") }}
+   {{- $mgCred := fromJson (include "secure-mcp.cred.mongodb" .) }}
+   - Tools Database:       Deployed MongoDB pod ({{ include "secure-mcp.toolsDb.mongodb.fullname" . }}:{{ int .Values.toolsDatabase.mongodb.service.port }}, tls={{ $tlsOn }}, authSource={{ $mgCred.mode }})
+   {{- else if and .Values.toolsDatabase.deploy (eq $dbType "redis") }}
+   {{- $rdCred := fromJson (include "secure-mcp.cred.toolsRedis" .) }}
+   - Tools Database:       Deployed Redis pod ({{ include "secure-mcp.toolsDb.redis.fullname" . }}:{{ int .Values.toolsDatabase.redis.service.port }}, tls={{ $tlsOn }}, authSource={{ $rdCred.mode }})
+   {{- else }}
+   - Tools Database:       {{ $dbType }} (external / mounted)
+   {{- end }}
+   {{- if .Values.vault.enabled }}
+   - Secret Manager:       Deployed HashiCorp Vault pod ({{ $httpScheme }}://{{ include "secure-mcp.vault.fullname" . }}:{{ int .Values.vault.service.port }}, mode={{ .Values.vault.mode }})
+   {{- else if $smProvider }}
+   - Secret Manager:       {{ $smProvider }}
+   {{- else }}
+   - Secret Manager:       Kubernetes Secret / Environment Variables / Secure Files
+   {{- end }}
+
+2. Connect to the MCP Server locally via port-forward:
+   kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "secure-mcp.fullname" . }} {{ int .Values.service.port }}:{{ int .Values.service.port }}
+
+   MCP Endpoint:    {{ $httpScheme }}://127.0.0.1:{{ int .Values.service.port }}{{ $endpointPath }}
+   Observability:   {{ $httpScheme }}://127.0.0.1:{{ int .Values.service.port }}/observability/system
+   Health Check:    {{ $httpScheme }}://127.0.0.1:{{ int .Values.service.port }}/healthz
+   Readiness Check: {{ $httpScheme }}://127.0.0.1:{{ int .Values.service.port }}/readyz

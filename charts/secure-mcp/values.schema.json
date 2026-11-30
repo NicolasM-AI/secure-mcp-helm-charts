@@ -1,0 +1,263 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "definitions": {
+    "envVarName": {
+      "type": "string",
+      "pattern": "^(\\$\\{[A-Za-z_][A-Za-z0-9_]*\\}|\\$?[A-Za-z_][A-Za-z0-9_]*)?$"
+    }
+  },
+  "properties": {
+    "replicaCount": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "credentials": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "enum": ["auto", "file", "env", "vault", "existingSecret"]
+        },
+        "files": {
+          "type": "object",
+          "properties": {
+            "oauthClientId": { "type": "string" },
+            "oauthClientSecret": { "type": "string" },
+            "observabilityCachePassword": { "type": "string" },
+            "rateLimitCachePassword": { "type": "string" },
+            "postgresPassword": { "type": "string" },
+            "mongodbRootPassword": { "type": "string" },
+            "toolsRedisPassword": { "type": "string" },
+            "vaultRootToken": { "type": "string" }
+          }
+        },
+        "filePaths": {
+          "type": "object",
+          "properties": {
+            "oauthClientId": { "type": "string" },
+            "oauthClientSecret": { "type": "string" },
+            "observabilityCachePassword": { "type": "string" },
+            "rateLimitCachePassword": { "type": "string" },
+            "postgresPassword": { "type": "string" },
+            "mongodbRootPassword": { "type": "string" },
+            "toolsRedisPassword": { "type": "string" },
+            "vaultRootToken": { "type": "string" }
+          }
+        },
+        "env": {
+          "type": "object",
+          "properties": {
+            "oauthClientId": { "$ref": "#/definitions/envVarName" },
+            "oauthClientSecret": { "$ref": "#/definitions/envVarName" },
+            "observabilityCachePassword": { "$ref": "#/definitions/envVarName" },
+            "rateLimitCachePassword": { "$ref": "#/definitions/envVarName" },
+            "postgresPassword": { "$ref": "#/definitions/envVarName" },
+            "mongodbRootPassword": { "$ref": "#/definitions/envVarName" },
+            "toolsRedisPassword": { "$ref": "#/definitions/envVarName" },
+            "vaultRootToken": { "$ref": "#/definitions/envVarName" }
+          }
+        },
+        "vault": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "address": { "type": "string" },
+            "agentInject": { "type": "boolean" },
+            "authMethod": {
+              "type": "string",
+              "enum": ["kubernetes", "token", "approle"]
+            },
+            "role": { "type": "string" },
+            "authMount": { "type": "string" },
+            "namespace": { "type": "string" },
+            "mountPoint": { "type": "string" },
+            "kvVersion": {
+              "type": "integer",
+              "enum": [1, 2]
+            },
+            "tlsSecretName": { "type": "string" },
+            "tlsSkipVerify": { "type": "boolean" },
+            "tokenEnv": { "$ref": "#/definitions/envVarName" }
+          }
+        }
+      }
+    },
+    "tls": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "autoGenerate": {
+          "type": "boolean"
+        },
+        "clientAuth": {
+          "type": "boolean"
+        }
+      }
+    },
+    "observability": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "observabilityCache": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["redis", "valkey", "Redis", "Valkey", "REDIS", "VALKEY"]
+        },
+        "externalUrl": {
+          "type": "string"
+        },
+        "auth": {
+          "type": "object",
+          "properties": {
+            "passwordEnv": { "$ref": "#/definitions/envVarName" }
+          }
+        }
+      }
+    },
+    "server": {
+      "type": "object",
+      "properties": {
+        "transport": {
+          "type": "string",
+          "enum": ["streamable-http", "sse", "stdio"]
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "oauth": {
+          "type": "object",
+          "properties": {
+            "clientIdEnv": { "$ref": "#/definitions/envVarName" },
+            "clientSecretEnv": { "$ref": "#/definitions/envVarName" }
+          }
+        }
+      }
+    },
+    "rateLimitCache": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["redis", "valkey", "Redis", "Valkey", "REDIS", "VALKEY"]
+        },
+        "auth": {
+          "type": "object",
+          "properties": {
+            "passwordEnv": { "$ref": "#/definitions/envVarName" }
+          }
+        }
+      }
+    },
+    "toolsDatabase": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "postgres",
+            "postgre",
+            "postgresql",
+            "mongodb",
+            "mongo",
+            "redis",
+            "json",
+            "memory"
+          ]
+        },
+        "deploy": {
+          "type": "boolean"
+        },
+        "postgres": {
+          "type": "object",
+          "properties": {
+            "pgvector": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "dimensions": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "indexType": {
+                  "type": "string",
+                  "enum": ["hnsw", "ivfflat", "none"]
+                }
+              }
+            },
+            "auth": {
+              "type": "object",
+              "properties": {
+                "passwordEnv": { "$ref": "#/definitions/envVarName" }
+              }
+            }
+          }
+        },
+        "mongodb": {
+          "type": "object",
+          "properties": {
+            "auth": {
+              "type": "object",
+              "properties": {
+                "rootPasswordEnv": { "$ref": "#/definitions/envVarName" }
+              }
+            }
+          }
+        },
+        "redis": {
+          "type": "object",
+          "properties": {
+            "auth": {
+              "type": "object",
+              "properties": {
+                "passwordEnv": { "$ref": "#/definitions/envVarName" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "vault": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["dev", "standalone"]
+        },
+        "auth": {
+          "type": "object",
+          "properties": {
+            "rootTokenEnv": { "$ref": "#/definitions/envVarName" }
+          }
+        }
+      }
+    },
+    "secretManager": {
+      "type": "object",
+      "properties": {
+        "keyEnvVar": { "$ref": "#/definitions/envVarName" }
+      }
+    }
+  }
+}

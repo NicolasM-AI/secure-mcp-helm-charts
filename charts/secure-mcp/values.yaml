@@ -1,0 +1,637 @@
+# Default values for secure-mcp.
+# Zero clear-text passwords or tokens are stored in this file.
+# All credentials MUST be passed at install time via a secure file (--set-file / -f / mounted file),
+# environment variable references, pre-existing Kubernetes Secrets, or HashiCorp Vault.
+
+replicaCount: 1
+
+image:
+  repository: secure-mcp
+  pullPolicy: IfNotPresent
+  # Overrides the image tag whose default is the chart appVersion.
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# -----------------------------------------------------------------------------
+# Centralized Zero-Cleartext Credential Delivery Configuration
+# -----------------------------------------------------------------------------
+credentials:
+  # Enforced secret delivery mode:
+  # - "auto": resolves per-component from Vault -> mounted file -> env var -> existingSecret -> --set-file content
+  # - "file": requires secure files (--set-file / -f credentials.files.* or mounted credentials.filePaths.* / *File)
+  # - "env": requires pod environment variable names (credentials.env.* / *Env) or existingSecret
+  # - "vault": requires HashiCorp Vault secret references (credentials.vault.secrets.* / *vaultSecret)
+  # - "existingSecret": requires pre-existing Kubernetes Secret names (*existingSecret)
+  source: "auto"
+
+  # 1. Secure file contents loaded at `helm install` time via `--set-file credentials.files.<key>=/path/to/secret`
+  #    or via a restricted (chmod 0600) external YAML file (`helm install -f /secure/secrets.yaml`).
+  #    Rendered strictly as base64 in Kubernetes Secret `data` (never `stringData`).
+  files:
+    oauthClientId: ""
+    oauthClientSecret: ""
+    observabilityCachePassword: ""
+    rateLimitCachePassword: ""
+    postgresPassword: ""
+    mongodbRootPassword: ""
+    toolsRedisPassword: ""
+    vaultRootToken: ""
+
+  # 2. Pre-mounted secure file paths inside containers (e.g., from CSI Secret Store, Secret volumes, or extraVolumes).
+  filePaths:
+    oauthClientId: ""
+    oauthClientSecret: ""
+    observabilityCachePassword: ""
+    rateLimitCachePassword: ""
+    postgresPassword: ""
+    mongodbRootPassword: ""
+    toolsRedisPassword: ""
+    vaultRootToken: ""
+
+  # 3. Environment variable names inside containers (MUST be env var identifiers like "MCP_POSTGRES_PASSWORD",
+  #    NEVER raw clear-text password values; supply values to pods via existingSecret / extraEnvFrom).
+  env:
+    oauthClientId: ""
+    oauthClientSecret: ""
+    observabilityCachePassword: ""
+    rateLimitCachePassword: ""
+    postgresPassword: ""
+    mongodbRootPassword: ""
+    toolsRedisPassword: ""
+    vaultRootToken: ""
+
+  # 4. HashiCorp Vault credential delivery (resolves component passwords directly from Vault without K8s password Secrets)
+  vault:
+    enabled: false
+    # Vault server URL (defaults to the in-cluster Vault URL when vault.enabled=true)
+    address: ""
+    # When true, injects secrets via HashiCorp Vault Agent Injector pod annotations (/vault/secrets/*).
+    # When false, fetches secrets via an initContainer into an in-memory tmpfs volume (/run/mcp-secrets/*).
+    agentInject: false
+    # Vault authentication method for initContainer / server: "kubernetes", "token", or "approle"
+    authMethod: "kubernetes"
+    # Vault Kubernetes auth role & mount path (when authMethod="kubernetes" or agentInject=true)
+    role: "secure-mcp"
+    authMount: "kubernetes"
+    # Optional Vault Enterprise / HCP namespace
+    namespace: ""
+    # Vault KV secrets engine mount & version (1 or 2)
+    mountPoint: "secret"
+    kvVersion: 2
+    # Optional Kubernetes Secret containing `ca.crt` to verify external Vault TLS (defaults to Cluster CA when tls.enabled=true)
+    tlsSecretName: ""
+    tlsSkipVerify: false
+    # Token auth references when authMethod="token" (never clear-text)
+    tokenExistingSecret: ""
+    tokenExistingSecretKey: "vault-token"
+    tokenEnv: ""
+    tokenFile: ""
+    # AppRole auth references when authMethod="approle"
+    approleExistingSecret: ""
+    approleRoleIdKey: "role-id"
+    approleSecretIdKey: "secret-id"
+    # Secret paths in "<path>#<field>" format relative to mountPoint (e.g. "secure-mcp/postgres#password")
+    secrets:
+      oauthClientId: ""
+      oauthClientSecret: ""
+      observabilityCachePassword: ""
+      rateLimitCachePassword: ""
+      postgresPassword: ""
+      mongodbRootPassword: ""
+      toolsRedisPassword: ""
+
+# -----------------------------------------------------------------------------
+# End-to-End TLS / HTTPS Encryption Between All Components
+# -----------------------------------------------------------------------------
+tls:
+  # Enforces TLS/HTTPS across all in-cluster and ingress/egress connections:
+  # - Clients / Ingress <-> Secure MCP Server (HTTPS / TLS 1.2+)
+  # - Secure MCP Server <-> Rate-Limiting Cache (rediss:// / valkeys://)
+  # - Secure MCP Server <-> Separate Observability Cache (rediss:// / valkeys://)
+  # - Secure MCP Server <-> Tools Database (PostgreSQL SSL verify-full, MongoDB requireTLS, Redis TLS)
+  # - Secure MCP Server <-> HashiCorp Vault (HTTPS + VAULT_CACERT)
+  enabled: true
+  # Automatically generate a Cluster CA and signed X.509 certificates (with DNS & IP SANs)
+  # for every deployed component when an existingSecret is not supplied.
+  autoGenerate: true
+  certValidityDays: 365
+  caValidityDays: 3650
+  # Require mutual TLS (mTLS) client certificates on the Secure MCP HTTPS listener
+  clientAuth: false
+  # Optional pre-existing Kubernetes Secrets containing `tls.crt`, `tls.key`, and `ca.crt`
+  caExistingSecret: ""
+  serverExistingSecret: ""
+  rateLimitCacheExistingSecret: ""
+  observabilityCacheExistingSecret: ""
+  toolsDatabaseExistingSecret: ""
+  vaultExistingSecret: ""
+
+# -----------------------------------------------------------------------------
+# Secure MCP Server Configuration
+# -----------------------------------------------------------------------------
+server:
+  transport: "streamable-http"  # "streamable-http", "sse", or "stdio"
+  host: "0.0.0.0"
+  port: 8000
+  apiBaseUrl: "https://localhost"
+  tokenUrl: "https://localhost"
+  scope: "default"
+  mockMode: false
+
+  # OAuth2 credentials (never passed in clear text; supply via secure file, env var, existingSecret, or Vault/SecretManager)
+  oauth:
+    clientId: ""
+    clientIdFileContent: ""
+    clientSecretFileContent: ""
+    clientIdFile: ""
+    clientSecretFile: ""
+    clientIdEnv: ""
+    clientSecretEnv: ""
+    existingSecret: ""
+    clientIdKey: "client-id"
+    clientSecretKey: "client-secret"
+    vaultClientIdSecret: ""
+    vaultClientSecretSecret: ""
+
+  # Optional separated gateway configuration rendered into /etc/secure-mcp/gateway_config.json
+  gatewayConfig: {}
+
+  # Optional frontend authentication configuration rendered into /etc/secure-mcp/frontend_auth_config.json
+  frontendAuthConfig: {}
+
+  # Optional agent onboarding & permissioning policy rendered into /etc/secure-mcp/agent_onboarding_config.json
+  agentOnboardingConfig: {}
+
+  # Optional full server_config.json dictionary rendered into /etc/secure-mcp/server_config.json
+  serverConfig: {}
+
+  # Used when toolsDatabase.type == "json"
+  toolsPath: "/etc/secure-mcp/tools.json"
+  toolsJson: []
+
+  command: []
+  extraArgs: []
+  extraEnv: []
+  extraEnvFrom: []
+  extraVolumes: []
+  extraVolumeMounts: []
+
+# -----------------------------------------------------------------------------
+# Observability & Separate Observability Redis/Valkey Cache Pod
+# -----------------------------------------------------------------------------
+observability:
+  enabled: true
+
+observabilityCache:
+  # If observability.enabled=true and no external separate Redis cache is provided (`externalUrl == ""`),
+  # automatically deploys a dedicated Redis/Valkey pod exclusively for observability telemetry.
+  enabled: true
+  # Cache engine: "redis" or "valkey"
+  provider: "redis"
+  # Optional external separate Redis/Valkey URL (e.g., "rediss://:$(OBSERVABILITY_CACHE_PASSWORD)@obs-redis.internal:6379/0").
+  # Never embed clear-text passwords in externalUrl; use $(ENV_VAR) placeholders instead.
+  externalUrl: ""
+  database: 0
+
+  image:
+    # Leave empty to automatically select "redis:7.4-alpine" or "valkey/valkey:8.0-alpine"
+    repository: ""
+    tag: ""
+    pullPolicy: IfNotPresent
+
+  auth:
+    enabled: true
+    passwordFileContent: ""
+    passwordFile: ""
+    passwordEnv: ""
+    existingSecret: ""
+    existingSecretPasswordKey: "observability-cache-password"
+    vaultSecret: ""
+
+  service:
+    type: ClusterIP
+    port: 6379
+
+  persistence:
+    enabled: false
+    storageClass: ""
+    accessModes:
+      - ReadWriteOnce
+    size: 4Gi
+
+  extraArgs: []
+  extraEnv: []
+  extraEnvFrom: []
+  extraVolumes: []
+  extraVolumeMounts: []
+  podAnnotations: {}
+  podSecurityContext: {}
+  securityContext: {}
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# Wait for deployed backing pods (rate-limit cache, observability cache, tools database, Vault) before starting server
+waitForDependencies:
+  enabled: true
+  maxAttempts: 60
+  image:
+    repository: busybox
+    tag: "1.37"
+    pullPolicy: IfNotPresent
+
+serviceAccount:
+  create: true
+  automount: true
+  annotations: {}
+  name: ""
+
+podAnnotations: {}
+podLabels: {}
+podSecurityContext: {}
+securityContext: {}
+
+service:
+  type: ClusterIP
+  port: 8000
+  nodePort: null
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: secure-mcp.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  initialDelaySeconds: 10
+  periodSeconds: 15
+  timeoutSeconds: 5
+
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: http
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 5
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 5
+  targetCPUUtilizationPercentage: 80
+  targetMemoryUtilizationPercentage: null
+
+pdb:
+  enabled: false
+  minAvailable: 1
+  maxUnavailable: null
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# -----------------------------------------------------------------------------
+# Rate-Limiting Cache Pod (Redis or Valkey)
+# -----------------------------------------------------------------------------
+rateLimitCache:
+  # Deploy an in-cluster pod for distributed gateway rate-limiting & throttling
+  enabled: true
+  # Cache engine: "valkey" or "redis"
+  provider: "redis"
+  # Optional external Redis/Valkey URL when enabled=false (use $(ENV_VAR) for auth, never clear-text passwords)
+  externalUrl: ""
+  database: 0
+
+  image:
+    # Leave empty to automatically select "valkey/valkey:8.0-alpine" or "redis:7.4-alpine"
+    repository: ""
+    tag: ""
+    pullPolicy: IfNotPresent
+
+  auth:
+    enabled: true
+    passwordFileContent: ""
+    passwordFile: ""
+    passwordEnv: ""
+    existingSecret: ""
+    existingSecretPasswordKey: "cache-password"
+    vaultSecret: ""
+
+  service:
+    type: ClusterIP
+    port: 6379
+
+  persistence:
+    enabled: false
+    storageClass: ""
+    accessModes:
+      - ReadWriteOnce
+    size: 2Gi
+
+  extraArgs: []
+  extraEnv: []
+  extraEnvFrom: []
+  extraVolumes: []
+  extraVolumeMounts: []
+  podAnnotations: {}
+  podSecurityContext: {}
+  securityContext: {}
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# -----------------------------------------------------------------------------
+# Tools Database Pod (PostgreSQL + pgvector, MongoDB, or Redis)
+# -----------------------------------------------------------------------------
+toolsDatabase:
+  # Backend type: "postgres" (or "postgre"/"postgresql"), "mongodb" (or "mongo"), "redis", "json", or "memory"
+  type: "postgres"
+  # Deploy a dedicated database pod in the cluster for the selected toolsDatabase.type
+  deploy: true
+
+  # 1. PostgreSQL Tools Database (with pgvector enabled by default)
+  postgres:
+    image:
+      repository: pgvector/pgvector
+      tag: pg17
+      pullPolicy: IfNotPresent
+
+    pgvector:
+      # Enables `CREATE EXTENSION IF NOT EXISTS vector`, adds `embedding vector(dimensions)` column & vector index
+      enabled: true
+      dimensions: 1536
+      # Vector index type: "hnsw", "ivfflat", or "none"
+      indexType: "hnsw"
+      distanceOps: "vector_cosine_ops"
+
+    table: "tools"
+    vectorColumn: "embedding"
+    # Used when toolsDatabase.deploy == false (never embed clear-text passwords; use $(ENV_VAR))
+    externalDsn: ""
+
+    auth:
+      username: "mcp"
+      database: "mcp"
+      passwordFileContent: ""
+      passwordFile: ""
+      passwordEnv: ""
+      existingSecret: ""
+      existingSecretPasswordKey: "postgres-password"
+      vaultSecret: ""
+
+    # Optional list of tool definition dicts pre-inserted into PostgreSQL at init
+    seedTools: []
+    extraInitSql: ""
+
+    service:
+      type: ClusterIP
+      port: 5432
+
+    persistence:
+      enabled: true
+      storageClass: ""
+      accessModes:
+        - ReadWriteOnce
+      size: 8Gi
+
+    extraArgs: []
+    extraEnv: []
+    extraEnvFrom: []
+    extraVolumes: []
+    extraVolumeMounts: []
+    podAnnotations: {}
+    podSecurityContext: {}
+    securityContext: {}
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: "1"
+        memory: 1Gi
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+
+  # 2. MongoDB Tools Database
+  mongodb:
+    image:
+      repository: mongo
+      tag: "8.0"
+      pullPolicy: IfNotPresent
+
+    # Used when toolsDatabase.deploy == false (never embed clear-text passwords; use $(ENV_VAR))
+    externalUri: ""
+
+    auth:
+      enabled: true
+      rootUsername: "mcp"
+      database: "mcp"
+      collection: "tools"
+      rootPasswordFileContent: ""
+      rootPasswordFile: ""
+      rootPasswordEnv: ""
+      existingSecret: ""
+      existingSecretPasswordKey: "mongodb-root-password"
+      vaultSecret: ""
+
+    # Optional list of tool definition dicts pre-inserted into MongoDB at init
+    seedTools: []
+
+    service:
+      type: ClusterIP
+      port: 27017
+
+    persistence:
+      enabled: true
+      storageClass: ""
+      accessModes:
+        - ReadWriteOnce
+      size: 8Gi
+
+    extraArgs: []
+    extraEnv: []
+    extraEnvFrom: []
+    extraVolumes: []
+    extraVolumeMounts: []
+    podAnnotations: {}
+    podSecurityContext: {}
+    securityContext: {}
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: "1"
+        memory: 1Gi
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+
+  # 3. Redis Tools Database
+  redis:
+    image:
+      repository: redis
+      tag: "7.4-alpine"
+      pullPolicy: IfNotPresent
+
+    database: 0
+    collection: "tools"
+    # Used when toolsDatabase.deploy == false (never embed clear-text passwords; use $(ENV_VAR))
+    externalUrl: ""
+
+    auth:
+      enabled: true
+      passwordFileContent: ""
+      passwordFile: ""
+      passwordEnv: ""
+      existingSecret: ""
+      existingSecretPasswordKey: "redis-password"
+      vaultSecret: ""
+
+    # Optional list of tool definition dicts seeded into Redis key `collection` at startup
+    seedTools: []
+
+    service:
+      type: ClusterIP
+      port: 6379
+
+    persistence:
+      enabled: true
+      storageClass: ""
+      accessModes:
+        - ReadWriteOnce
+      size: 4Gi
+
+    extraArgs: []
+    extraEnv: []
+    extraEnvFrom: []
+    extraVolumes: []
+    extraVolumeMounts: []
+    podAnnotations: {}
+    podSecurityContext: {}
+    securityContext: {}
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+
+# -----------------------------------------------------------------------------
+# HashiCorp Vault Pod & Secret Manager Configuration
+# -----------------------------------------------------------------------------
+vault:
+  # Deploy an in-cluster HashiCorp Vault pod for SecretManager
+  enabled: true
+  # Vault execution mode: "dev" (auto-unsealed dev server) or "standalone" (persistent file storage)
+  mode: "standalone"
+  ui: true
+  disableMlock: true
+
+  image:
+    repository: hashicorp/vault
+    tag: "1.18"
+    pullPolicy: IfNotPresent
+
+  mountPoint: "secret"
+  kvVersion: 2
+  namespace: ""
+
+  auth:
+    rootTokenFileContent: ""
+    rootTokenFile: ""
+    rootTokenEnv: ""
+    existingSecret: ""
+    existingSecretTokenKey: "vault-token"
+
+  # Optional Kubernetes Secret whose keys are Vault secret names containing JSON payloads seeded in dev mode
+  seedSecretsExistingSecret: ""
+
+  service:
+    type: ClusterIP
+    port: 8200
+
+  persistence:
+    enabled: false
+    storageClass: ""
+    accessModes:
+      - ReadWriteOnce
+    size: 4Gi
+
+  extraArgs: []
+  extraEnv: []
+  extraEnvFrom: []
+  extraVolumes: []
+  extraVolumeMounts: []
+  podAnnotations: {}
+  podSecurityContext: {}
+  securityContext: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+secretManager:
+  # Defaults automatically to "vault" when vault.enabled=true or credentials.vault.enabled=true; can also be "vault", "gcp", or "none"
+  provider: ""
+  # Used when vault.enabled=false and secretManager.provider="vault"
+  externalVaultAddr: ""
+  # Name of the environment variable holding the Vault token (never clear-text)
+  keyEnvVar: "VAULT_TOKEN"
+  # Optional Vault Kubernetes ServiceAccount auth role (avoids static Vault tokens)
+  k8sRole: ""
+  # Optional pre-existing Kubernetes Secret with `role-id` and `secret-id` for Vault AppRole auth
+  approleExistingSecret: ""
+  approleRoleIdKey: "role-id"
+  approleSecretIdKey: "secret-id"
+  # GCP project ID (when provider="gcp") or optional Vault secret path prefix
+  projectId: ""
+  # Secret names in Vault / GCP Secret Manager for OAuth2 credentials (supports "secret#field")
+  clientIdSecret: ""
+  clientSecretSecret: ""

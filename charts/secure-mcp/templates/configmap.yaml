@@ -1,0 +1,39 @@
+{{- $dbType := include "secure-mcp.toolsDb.type" . -}}
+{{- $hasGatewayCfg := not (empty .Values.server.gatewayConfig) -}}
+{{- $hasFrontendAuthCfg := not (empty .Values.server.frontendAuthConfig) -}}
+{{- $hasAgentOnboardingCfg := not (empty .Values.server.agentOnboardingConfig) -}}
+{{- $hasServerCfg := not (empty .Values.server.serverConfig) -}}
+{{- $hasToolsJson := and (eq $dbType "json") (not (empty .Values.server.toolsJson)) -}}
+{{- if or $hasGatewayCfg $hasFrontendAuthCfg $hasAgentOnboardingCfg $hasServerCfg $hasToolsJson }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "secure-mcp.fullname" . }}-config
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+data:
+  {{- if $hasGatewayCfg }}
+  gateway_config.json: |
+    {{- mustToPrettyJson .Values.server.gatewayConfig | nindent 4 }}
+  {{- end }}
+  {{- if $hasFrontendAuthCfg }}
+  frontend_auth_config.json: |
+    {{- mustToPrettyJson .Values.server.frontendAuthConfig | nindent 4 }}
+  {{- end }}
+  {{- if $hasAgentOnboardingCfg }}
+  agent_onboarding_config.json: |
+    {{- mustToPrettyJson .Values.server.agentOnboardingConfig | nindent 4 }}
+  {{- end }}
+  {{- if $hasServerCfg }}
+  server_config.json: |
+    {{- mustToPrettyJson .Values.server.serverConfig | nindent 4 }}
+  {{- end }}
+  {{- if $hasToolsJson }}
+  tools.json: |
+    {{- if kindIs "slice" .Values.server.toolsJson }}
+    {{- dict "tools" .Values.server.toolsJson | mustToPrettyJson | nindent 4 }}
+    {{- else }}
+    {{- mustToPrettyJson .Values.server.toolsJson | nindent 4 }}
+    {{- end }}
+  {{- end }}
+{{- end }}

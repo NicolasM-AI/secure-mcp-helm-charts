@@ -1,0 +1,311 @@
+{{- if .Values.vault.enabled }}
+{{- $fullname := include "secure-mcp.vault.fullname" . -}}
+{{- $v := .Values.vault -}}
+{{- $mode := lower (default "dev" $v.mode) -}}
+{{- $tlsOn := .Values.tls.enabled -}}
+{{- $port := int $v.service.port -}}
+{{- $scheme := ternary "https" "http" $tlsOn -}}
+{{- if not (has $mode (list "dev" "standalone")) -}}
+{{- fail (printf "Invalid vault.mode '%s': expected 'dev' or 'standalone'" $v.mode) -}}
+{{- end -}}
+{{- $tokCred := fromJson (include "secure-mcp.cred.vaultToken" .) -}}
+{{- $useSecretRef := or (eq $tokCred.mode "existingSecret") (eq $tokCred.mode "fileContent") -}}
+{{- if eq $tokCred.mode "fileContent" }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "secure-mcp.vault.secretName" . }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: vault
+type: Opaque
+data:
+  {{ include "secure-mcp.vault.secretKey" . }}: {{ $tokCred.fileContent | b64enc | quote }}
+---
+{{- end }}
+{{- if or (eq $mode "standalone") $tlsOn }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-config
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: vault
+data:
+  vault.hcl: |
+    {{- if eq $mode "standalone" }}
+    ui = {{ $v.ui | default true }}
+    disable_mlock = {{ $v.disableMlock | default true }}
+
+    storage "file" {
+      path = "/vault/data"
+    }
+
+    listener "tcp" {
+      address     = "0.0.0.0:{{ $port }}"
+      {{- if $tlsOn }}
+      tls_disable        = 0
+      tls_cert_file      = "/tls/tls.crt"
+      tls_key_file       = "/tls/tls.key"
+      tls_client_ca_file = "/tls/ca.crt"
+      tls_min_version    = "tls12"
+      {{- else }}
+      tls_disable = 1
+      {{- end }}
+    }
+
+    api_addr = "{{ $scheme }}://{{ $fullname }}:{{ $port }}"
+    {{- else }}
+    listener "tcp" {
+      address            = "0.0.0.0:{{ $port }}"
+      tls_disable        = 0
+      tls_cert_file      = "/tls/tls.crt"
+      tls_key_file       = "/tls/tls.key"
+      tls_client_ca_file = "/tls/ca.crt"
+      tls_min_version    = "tls12"
+    }
+    {{- end }}
+---
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: vault
+spec:
+  type: {{ $v.service.type }}
+  ports:
+    - port: {{ $port }}
+      targetPort: http
+      protocol: TCP
+      name: {{ ternary "https" "http" $tlsOn }}
+  selector:
+    {{- include "secure-mcp.vault.selectorLabels" . | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: vault
+spec:
+  serviceName: {{ $fullname }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "secure-mcp.vault.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- with $v.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "secure-mcp.vault.selectorLabels" . | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "secure-mcp.serviceAccountName" . }}
+      {{- with $v.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: vault
+          image: "{{ $v.image.repository }}:{{ $v.image.tag }}"
+          imagePullPolicy: {{ $v.image.pullPolicy }}
+          {{- with $v.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if and (eq $mode "dev") (eq $tokCred.mode "file") }}
+          command:
+            - sh
+            - -c
+            - {{ printf "VAULT_TOKEN=\"$(tr -d '\\r\\n' < '%s')\"; VAULT_DEV_ROOT_TOKEN_ID=\"$VAULT_TOKEN\"; export VAULT_TOKEN VAULT_DEV_ROOT_TOKEN_ID; exec docker-entrypoint.sh \"$@\"" $tokCred.filePath | quote }}
+            - --
+          {{- else if and (eq $mode "dev") (eq $tokCred.mode "env") }}
+          command:
+            - sh
+            - -c
+            - {{ printf "VAULT_TOKEN=\"${%s}\"; VAULT_DEV_ROOT_TOKEN_ID=\"$VAULT_TOKEN\"; export VAULT_TOKEN VAULT_DEV_ROOT_TOKEN_ID; exec docker-entrypoint.sh \"$@\"" $tokCred.envVar | quote }}
+            - --
+          {{- end }}
+          {{- if eq $mode "dev" }}
+          args:
+            - server
+            - -dev
+            {{- if $tlsOn }}
+            - -dev-listen-address=127.0.0.1:{{ add $port 1 }}
+            - -config=/vault/config/vault.hcl
+            {{- else }}
+            - -dev-listen-address=0.0.0.0:{{ $port }}
+            {{- end }}
+            {{- range $v.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          {{- else }}
+          args:
+            - server
+            - -config=/vault/config/vault.hcl
+            {{- range $v.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          {{- end }}
+          env:
+            - name: VAULT_ADDR
+              value: "{{ $scheme }}://127.0.0.1:{{ $port }}"
+            - name: VAULT_API_ADDR
+              value: "{{ $scheme }}://{{ $fullname }}:{{ $port }}"
+            {{- if $tlsOn }}
+            - name: VAULT_CACERT
+              value: "/tls/ca.crt"
+            {{- end }}
+            {{- if and (eq $mode "dev") $useSecretRef }}
+            - name: VAULT_DEV_ROOT_TOKEN_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "secure-mcp.vault.secretName" . }}
+                  key: {{ include "secure-mcp.vault.secretKey" . }}
+            - name: VAULT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "secure-mcp.vault.secretName" . }}
+                  key: {{ include "secure-mcp.vault.secretKey" . }}
+            {{- end }}
+            {{- with $v.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with $v.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if and (eq $mode "dev") $v.seedSecretsExistingSecret }}
+          lifecycle:
+            postStart:
+              exec:
+                command:
+                  - sh
+                  - -c
+                  - |
+                    i=0
+                    while [ "$i" -lt 30 ]; do
+                      if vault status >/dev/null 2>&1; then
+                        {{- $mount := default "secret" $v.mountPoint }}
+                        for f in /vault/seed/*; do
+                          [ -f "$f" ] || continue
+                          name="$(basename "$f" .json)"
+                          vault kv put -mount={{ $mount | quote }} "$name" @"$f" >/dev/null 2>&1 || true
+                        done
+                        exit 0
+                      fi
+                      i=$((i + 1))
+                      sleep 1
+                    done
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ $port }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: "/v1/sys/health?standbyok=true&sealedcode=204&uninitcode=204"
+              port: http
+              scheme: {{ ternary "HTTPS" "HTTP" $tlsOn }}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              {{- if eq $mode "dev" }}
+              path: "/v1/sys/health?standbyok=true"
+              {{- else }}
+              path: "/v1/sys/health?standbyok=true&sealedcode=204&uninitcode=204"
+              {{- end }}
+              port: http
+              scheme: {{ ternary "HTTPS" "HTTP" $tlsOn }}
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          {{- with $v.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /vault/data
+            {{- if or (eq $mode "standalone") $tlsOn }}
+            - name: config
+              mountPath: /vault/config
+              readOnly: true
+            {{- end }}
+            {{- if $tlsOn }}
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            {{- end }}
+            {{- if $v.seedSecretsExistingSecret }}
+            - name: seed-secrets
+              mountPath: /vault/seed
+              readOnly: true
+            {{- end }}
+            {{- with $v.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      {{- with $v.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $v.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $v.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if or (not $v.persistence.enabled) (eq $mode "standalone") $tlsOn $v.seedSecretsExistingSecret $v.extraVolumes }}
+      volumes:
+        {{- if not $v.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        {{- if or (eq $mode "standalone") $tlsOn }}
+        - name: config
+          configMap:
+            name: {{ $fullname }}-config
+        {{- end }}
+        {{- if $tlsOn }}
+        - name: tls
+          secret:
+            secretName: {{ include "secure-mcp.tls.vaultSecretName" . }}
+        {{- end }}
+        {{- if $v.seedSecretsExistingSecret }}
+        - name: seed-secrets
+          secret:
+            secretName: {{ $v.seedSecretsExistingSecret }}
+        {{- end }}
+        {{- with $v.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+  {{- if $v.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          {{- toYaml $v.persistence.accessModes | nindent 10 }}
+        {{- if $v.persistence.storageClass }}
+        storageClassName: {{ $v.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $v.persistence.size | quote }}
+  {{- end }}
+{{- end }}

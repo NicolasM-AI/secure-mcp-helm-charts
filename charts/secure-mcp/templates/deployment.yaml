@@ -1,0 +1,561 @@
+{{- include "secure-mcp.validateNoCleartextPasswords" . -}}
+{{- $dbType := include "secure-mcp.toolsDb.type" . -}}
+{{- $smProvider := include "secure-mcp.secretManager.provider" . -}}
+{{- $cacheUrl := include "secure-mcp.rateLimitCache.url" . -}}
+{{- $obsCacheUrl := include "secure-mcp.observabilityCache.url" . -}}
+{{- $deployObsCache := include "secure-mcp.observabilityCache.shouldDeploy" . -}}
+{{- $tlsOn := .Values.tls.enabled -}}
+{{- $cv := default (dict) .Values.credentials.vault -}}
+{{- $rlCred := fromJson (include "secure-mcp.cred.rateLimitCache" .) -}}
+{{- $obsCred := fromJson (include "secure-mcp.cred.observabilityCache" .) -}}
+{{- $dbCred := dict "mode" "none" "envVar" "TOOLS_DB_PASSWORD" "filePath" "" -}}
+{{- if eq $dbType "postgres" -}}
+{{- $dbCred = fromJson (include "secure-mcp.cred.postgres" .) -}}
+{{- else if eq $dbType "mongodb" -}}
+{{- $dbCred = fromJson (include "secure-mcp.cred.mongodb" .) -}}
+{{- else if eq $dbType "redis" -}}
+{{- $dbCred = fromJson (include "secure-mcp.cred.toolsRedis" .) -}}
+{{- end -}}
+{{- $tokCred := fromJson (include "secure-mcp.cred.vaultToken" .) -}}
+{{- $cidCred := fromJson (include "secure-mcp.cred.oauthClientId" .) -}}
+{{- $csecCred := fromJson (include "secure-mcp.cred.oauthClientSecret" .) -}}
+{{- $keyEnv := include "secure-mcp.normalizeEnvVarName" (dict "value" (default "VAULT_TOKEN" .Values.secretManager.keyEnvVar) "label" "secretManager.keyEnvVar") -}}
+{{- $k8sRole := coalesce .Values.secretManager.k8sRole (ternary $cv.role "" (and $cv.enabled (eq (default "kubernetes" $cv.authMethod) "kubernetes"))) -}}
+{{- $arSecret := coalesce .Values.secretManager.approleExistingSecret $cv.approleExistingSecret -}}
+
+{{- $vaultSecrets := list -}}
+{{- if and .Values.rateLimitCache.enabled .Values.rateLimitCache.auth.enabled (eq $rlCred.mode "vault") -}}
+{{- $vaultSecrets = append $vaultSecrets $rlCred -}}
+{{- end -}}
+{{- if and $deployObsCache .Values.observabilityCache.auth.enabled (eq $obsCred.mode "vault") -}}
+{{- $vaultSecrets = append $vaultSecrets $obsCred -}}
+{{- end -}}
+{{- if and .Values.toolsDatabase.deploy (eq $dbCred.mode "vault") -}}
+{{- $vaultSecrets = append $vaultSecrets $dbCred -}}
+{{- end -}}
+{{- if eq $cidCred.mode "vault" -}}
+{{- $vaultSecrets = append $vaultSecrets $cidCred -}}
+{{- end -}}
+{{- if eq $csecCred.mode "vault" -}}
+{{- $vaultSecrets = append $vaultSecrets $csecCred -}}
+{{- end -}}
+
+{{- $exportVaultTokenFile := and (eq $smProvider "vault") (eq $tokCred.mode "none") (not $cv.agentInject) (or (gt (len $vaultSecrets) 0) (not (empty .Values.secretManager.k8sRole)) (not (empty .Values.secretManager.approleExistingSecret)) $cv.enabled) -}}
+{{- $useVaultAgent := and (gt (len $vaultSecrets) 0) $cv.agentInject -}}
+{{- $useVaultInit := and (or (gt (len $vaultSecrets) 0) $exportVaultTokenFile) (not $cv.agentInject) -}}
+
+{{- $needsRuntimeSecretResolve := and (empty .Values.server.command) (or
+  (has $rlCred.mode (list "vault" "file" "env"))
+  (has $obsCred.mode (list "vault" "file" "env"))
+  (has $dbCred.mode (list "vault" "file" "env"))
+  (has $tokCred.mode (list "file" "env"))
+  (has $cidCred.mode (list "vault" "file" "env"))
+  (has $csecCred.mode (list "vault" "file" "env"))
+  $exportVaultTokenFile
+) -}}
+
+{{- $hasGatewayCfg := not (empty .Values.server.gatewayConfig) -}}
+{{- $hasFrontendAuthCfg := not (empty .Values.server.frontendAuthConfig) -}}
+{{- $hasAgentOnboardingCfg := not (empty .Values.server.agentOnboardingConfig) -}}
+{{- $hasServerCfg := not (empty .Values.server.serverConfig) -}}
+{{- $hasToolsJson := and (eq $dbType "json") (not (empty .Values.server.toolsJson)) -}}
+{{- $hasConfigMap := or $hasGatewayCfg $hasFrontendAuthCfg $hasAgentOnboardingCfg $hasServerCfg $hasToolsJson -}}
+{{- $hasDeployedDb := and .Values.toolsDatabase.deploy (has $dbType (list "postgres" "mongodb" "redis")) -}}
+{{- $needsWaitInit := and .Values.waitForDependencies.enabled (or .Values.rateLimitCache.enabled $deployObsCache $hasDeployedDb .Values.vault.enabled) -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "secure-mcp.fullname" . }}
+  labels:
+    {{- include "secure-mcp.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "secure-mcp.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- if or $hasConfigMap .Values.podAnnotations $useVaultAgent }}
+      annotations:
+        {{- if $hasConfigMap }}
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- end }}
+        {{- if $useVaultAgent }}
+        {{- include "secure-mcp.vault.agentAnnotations" (dict "root" . "secrets" $vaultSecrets) | nindent 8 }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      labels:
+        {{- include "secure-mcp.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "secure-mcp.serviceAccountName" . }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if or $needsWaitInit $useVaultInit }}
+      initContainers:
+        {{- if $needsWaitInit }}
+        - name: wait-for-dependencies
+          image: "{{ .Values.waitForDependencies.image.repository }}:{{ .Values.waitForDependencies.image.tag }}"
+          imagePullPolicy: {{ .Values.waitForDependencies.image.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              wait_tcp() {
+                name="$1"
+                host="$2"
+                port="$3"
+                echo "Waiting for ${name} at ${host}:${port}..."
+                i=0
+                while ! nc -z -w 2 "$host" "$port" 2>/dev/null; do
+                  i=$((i + 1))
+                  if [ "$i" -ge {{ int (default 60 .Values.waitForDependencies.maxAttempts) }} ]; then
+                    echo "Timed out waiting for ${name} at ${host}:${port}" >&2
+                    exit 1
+                  fi
+                  sleep 2
+                done
+                echo "${name} is reachable."
+              }
+              {{- if .Values.rateLimitCache.enabled }}
+              wait_tcp "rate-limit-cache" {{ include "secure-mcp.rateLimitCache.fullname" . | quote }} {{ int .Values.rateLimitCache.service.port | quote }}
+              {{- end }}
+              {{- if $deployObsCache }}
+              wait_tcp "observability-cache" {{ include "secure-mcp.observabilityCache.fullname" . | quote }} {{ int .Values.observabilityCache.service.port | quote }}
+              {{- end }}
+              {{- if and .Values.toolsDatabase.deploy (eq $dbType "postgres") }}
+              wait_tcp "tools-postgres" {{ include "secure-mcp.toolsDb.postgres.fullname" . | quote }} {{ int .Values.toolsDatabase.postgres.service.port | quote }}
+              {{- else if and .Values.toolsDatabase.deploy (eq $dbType "mongodb") }}
+              wait_tcp "tools-mongodb" {{ include "secure-mcp.toolsDb.mongodb.fullname" . | quote }} {{ int .Values.toolsDatabase.mongodb.service.port | quote }}
+              {{- else if and .Values.toolsDatabase.deploy (eq $dbType "redis") }}
+              wait_tcp "tools-redis" {{ include "secure-mcp.toolsDb.redis.fullname" . | quote }} {{ int .Values.toolsDatabase.redis.service.port | quote }}
+              {{- end }}
+              {{- if .Values.vault.enabled }}
+              wait_tcp "vault" {{ include "secure-mcp.vault.fullname" . | quote }} {{ int .Values.vault.service.port | quote }}
+              {{- end }}
+        {{- end }}
+        {{- if $useVaultInit }}
+        {{- include "secure-mcp.vault.fetchInitContainer" (dict "root" . "secrets" $vaultSecrets "exportTokenFile" $exportVaultTokenFile) | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: {{ .Chart.Name }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if .Values.server.command }}
+          command:
+            {{- toYaml .Values.server.command | nindent 12 }}
+          {{- else if $needsRuntimeSecretResolve }}
+          command:
+            - python3
+            - -c
+            - |
+              import os, re, sys, urllib.parse
+
+              file_mappings = [
+                  ("CLIENT_ID_FILE", "CLIENT_ID"),
+                  ("CLIENT_SECRET_FILE", "CLIENT_SECRET"),
+                  ("RATE_LIMIT_CACHE_PASSWORD_FILE", {{ $rlCred.envVar | quote }}),
+                  ("OBSERVABILITY_CACHE_PASSWORD_FILE", {{ $obsCred.envVar | quote }}),
+                  ("TOOLS_DB_PASSWORD_FILE", {{ $dbCred.envVar | quote }}),
+                  ("VAULT_TOKEN_FILE", {{ $keyEnv | quote }}),
+              ]
+              for file_env, target_env in file_mappings:
+                  fpath = os.environ.get(file_env, "").strip()
+                  if fpath and os.path.isfile(fpath):
+                      with open(fpath, "r", encoding="utf-8") as fh:
+                          os.environ[target_env] = fh.read().rstrip("\r\n")
+
+              env_mappings = [
+                  ("CLIENT_ID_ENV", "CLIENT_ID"),
+                  ("CLIENT_SECRET_ENV", "CLIENT_SECRET"),
+                  ("VAULT_TOKEN_ENV", {{ $keyEnv | quote }}),
+              ]
+              for src_ptr, target_env in env_mappings:
+                  src_name = os.environ.get(src_ptr, "").strip()
+                  if src_name and src_name in os.environ:
+                      os.environ[target_env] = os.environ[src_name]
+
+              url_vars = (
+                  "RATE_LIMIT_CACHE_URL",
+                  "OBSERVABILITY_REDIS_URL",
+                  "POSTGRES_DSN",
+                  "MONGO_URI",
+                  "REDIS_URL",
+              )
+              pattern = re.compile(r"\$\(([A-Za-z_][A-Za-z0-9_]*)\)")
+              for uvar in url_vars:
+                  raw_url = os.environ.get(uvar)
+                  if raw_url and "$(" in raw_url:
+                      def _repl(match):
+                          vname = match.group(1)
+                          if vname not in os.environ:
+                              raise RuntimeError(f"Required secret environment variable '{vname}' for {uvar} is not set.")
+                          return urllib.parse.quote(os.environ[vname], safe="")
+                      os.environ[uvar] = pattern.sub(_repl, raw_url)
+
+              os.execvp("uv", ["uv", "run", "server.py", *sys.argv[1:]])
+          {{- end }}
+          {{- if .Values.server.extraArgs }}
+          args:
+            {{- toYaml .Values.server.extraArgs | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ int .Values.server.port }}
+              protocol: TCP
+          env:
+            - name: MCP_TRANSPORT
+              value: {{ .Values.server.transport | quote }}
+            - name: HOST
+              value: {{ .Values.server.host | quote }}
+            - name: PORT
+              value: {{ int .Values.server.port | quote }}
+            - name: API_BASE_URL
+              value: {{ .Values.server.apiBaseUrl | quote }}
+            - name: TOKEN_URL
+              value: {{ .Values.server.tokenUrl | quote }}
+            - name: SCOPE
+              value: {{ .Values.server.scope | quote }}
+            - name: MOCK_MODE
+              value: {{ ternary "true" "false" .Values.server.mockMode | quote }}
+            {{- if $tlsOn }}
+            - name: TLS_CERTFILE
+              value: /etc/secure-mcp/tls/tls.crt
+            - name: TLS_KEYFILE
+              value: /etc/secure-mcp/tls/tls.key
+            - name: TLS_CA_CERTS
+              value: /etc/secure-mcp/tls/ca.crt
+            - name: SSL_CERT_FILE
+              value: /etc/secure-mcp/tls/ca.crt
+            - name: REQUESTS_CA_BUNDLE
+              value: /etc/secure-mcp/tls/ca.crt
+            - name: TLS_CLIENT_AUTH
+              value: {{ ternary "true" "false" .Values.tls.clientAuth | quote }}
+            {{- end }}
+            {{- if $hasServerCfg }}
+            - name: SERVER_CONFIG
+              value: /etc/secure-mcp/server_config.json
+            {{- end }}
+            {{- if $hasGatewayCfg }}
+            - name: GATEWAY_CONFIG
+              value: /etc/secure-mcp/gateway_config.json
+            {{- end }}
+            {{- if $hasFrontendAuthCfg }}
+            - name: FRONTEND_AUTH_CONFIG
+              value: /etc/secure-mcp/frontend_auth_config.json
+            {{- end }}
+            {{- if $hasAgentOnboardingCfg }}
+            - name: AGENT_ONBOARDING_CONFIG
+              value: /etc/secure-mcp/agent_onboarding_config.json
+            {{- end }}
+
+            {{- /* OAuth2 Credentials (secure file, env var, existingSecret, or Vault) */}}
+            {{- if or (eq $cidCred.mode "existingSecret") (eq $cidCred.mode "fileContent") }}
+            - name: CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "secure-mcp.serverSecretName" . }}
+                  key: {{ default "client-id" .Values.server.oauth.clientIdKey }}
+                  optional: true
+            {{- else if or (eq $cidCred.mode "vault") (eq $cidCred.mode "file") }}
+            - name: CLIENT_ID_FILE
+              value: {{ $cidCred.filePath | quote }}
+            {{- else if eq $cidCred.mode "env" }}
+            {{- if ne $cidCred.envVar "CLIENT_ID" }}
+            - name: CLIENT_ID_ENV
+              value: {{ $cidCred.envVar | quote }}
+            {{- end }}
+            {{- else if .Values.server.oauth.clientId }}
+            - name: CLIENT_ID
+              value: {{ .Values.server.oauth.clientId | quote }}
+            {{- end }}
+
+            {{- if or (eq $csecCred.mode "existingSecret") (eq $csecCred.mode "fileContent") }}
+            - name: CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "secure-mcp.serverSecretName" . }}
+                  key: {{ default "client-secret" .Values.server.oauth.clientSecretKey }}
+                  optional: true
+            {{- else if or (eq $csecCred.mode "vault") (eq $csecCred.mode "file") }}
+            - name: CLIENT_SECRET_FILE
+              value: {{ $csecCred.filePath | quote }}
+            {{- else if eq $csecCred.mode "env" }}
+            {{- if ne $csecCred.envVar "CLIENT_SECRET" }}
+            - name: CLIENT_SECRET_ENV
+              value: {{ $csecCred.envVar | quote }}
+            {{- end }}
+            {{- end }}
+
+            {{- /* Rate-Limiting Cache (Redis or Valkey) */}}
+            {{- if and .Values.rateLimitCache.enabled .Values.rateLimitCache.auth.enabled }}
+            {{- if or (eq $rlCred.mode "existingSecret") (eq $rlCred.mode "fileContent") }}
+            - name: {{ $rlCred.envVar }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "secure-mcp.rateLimitCache.secretName" . }}
+                  key: {{ include "secure-mcp.rateLimitCache.secretKey" . }}
+            {{- else if or (eq $rlCred.mode "vault") (eq $rlCred.mode "file") }}
+            - name: RATE_LIMIT_CACHE_PASSWORD_FILE
+              value: {{ $rlCred.filePath | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if $cacheUrl }}
+            - name: RATE_LIMIT_CACHE_URL
+              value: {{ $cacheUrl | quote }}
+            {{- end }}
+
+            {{- /* Separate Observability Cache (Redis or Valkey) */}}
+            - name: OBSERVABILITY_ENABLED
+              value: {{ ternary "true" "false" .Values.observability.enabled | quote }}
+            {{- if and $deployObsCache .Values.observabilityCache.auth.enabled }}
+            {{- if or (eq $obsCred.mode "existingSecret") (eq $obsCred.mode "fileContent") }}
+            - name: {{ $obsCred.envVar }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "secure-mcp.observabilityCache.secretName" . }}
+                  key: {{ include "secure-mcp.observabilityCache.secretKey" . }}
+            {{- else if or (eq $obsCred.mode "vault") (eq $obsCred.mode "file") }}
+            - name: OBSERVABILITY_CACHE_PASSWORD_FILE
+              value: {{ $obsCred.filePath | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if $obsCacheUrl }}
+            - name: OBSERVABILITY_REDIS_URL
+              value: {{ $obsCacheUrl | quote }}
+            {{- end }}
+
+            {{- /* Tools Database (PostgreSQL+pgvector, MongoDB, Redis, JSON, Memory) */}}
+            - name: REGISTRY_SOURCE
+              value: {{ $dbType | quote }}
+            {{- if eq $dbType "postgres" }}
+            {{- if .Values.toolsDatabase.deploy }}
+            {{- if or (eq $dbCred.mode "existingSecret") (eq $dbCred.mode "fileContent") }}
+            - name: {{ $dbCred.envVar }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "secure-mcp.toolsDb.postgres.secretName" . }}
+                  key: {{ include "secure-mcp.toolsDb.postgres.secretKey" . }}
+            {{- else if or (eq $dbCred.mode "vault") (eq $dbCred.mode "file") }}
+            - name: TOOLS_DB_PASSWORD_FILE
+              value: {{ $dbCred.filePath | quote }}
+            {{- end }}
+            {{- end }}
+            - name: POSTGRES_DSN
+              value: {{ include "secure-mcp.toolsDb.postgres.dsn" . | quote }}
+            - name: POSTGRES_TABLE
+              value: {{ default "tools" .Values.toolsDatabase.postgres.table | quote }}
+            - name: POSTGRES_VECTOR_COLUMN
+              value: {{ default "embedding" .Values.toolsDatabase.postgres.vectorColumn | quote }}
+            {{- else if eq $dbType "mongodb" }}
+            {{- if and .Values.toolsDatabase.deploy .Values.toolsDatabase.mongodb.auth.enabled }}
+            {{- if or (eq $dbCred.mode "existingSecret") (eq $dbCred.mode "fileContent") }}
+            - name: {{ $dbCred.envVar }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "secure-mcp.toolsDb.mongodb.secretName" . }}
+                  key: {{ include "secure-mcp.toolsDb.mongodb.secretKey" . }}
+            {{- else if or (eq $dbCred.mode "vault") (eq $dbCred.mode "file") }}
+            - name: TOOLS_DB_PASSWORD_FILE
+              value: {{ $dbCred.filePath | quote }}
+            {{- end }}
+            {{- end }}
+            - name: MONGO_URI
+              value: {{ include "secure-mcp.toolsDb.mongodb.uri" . | quote }}
+            - name: MONGO_DB
+              value: {{ default "mcp" .Values.toolsDatabase.mongodb.auth.database | quote }}
+            - name: MONGO_COLLECTION
+              value: {{ default "tools" .Values.toolsDatabase.mongodb.auth.collection | quote }}
+            {{- else if eq $dbType "redis" }}
+            {{- if and .Values.toolsDatabase.deploy .Values.toolsDatabase.redis.auth.enabled }}
+            {{- if or (eq $dbCred.mode "existingSecret") (eq $dbCred.mode "fileContent") }}
+            - name: {{ $dbCred.envVar }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "secure-mcp.toolsDb.redis.secretName" . }}
+                  key: {{ include "secure-mcp.toolsDb.redis.secretKey" . }}
+            {{- else if or (eq $dbCred.mode "vault") (eq $dbCred.mode "file") }}
+            - name: TOOLS_DB_PASSWORD_FILE
+              value: {{ $dbCred.filePath | quote }}
+            {{- end }}
+            {{- end }}
+            - name: REDIS_URL
+              value: {{ include "secure-mcp.toolsDb.redis.url" . | quote }}
+            - name: REDIS_COLLECTION
+              value: {{ default "tools" .Values.toolsDatabase.redis.collection | quote }}
+            {{- else if eq $dbType "json" }}
+            - name: TOOLS_PATH
+              value: {{ default "/etc/secure-mcp/tools.json" .Values.server.toolsPath | quote }}
+            {{- end }}
+
+            {{- /* Secret Manager (HashiCorp Vault or GCP Secret Manager) */}}
+            {{- if and $smProvider (ne $smProvider "none") }}
+            - name: SECRET_MANAGER_PROVIDER
+              value: {{ $smProvider | quote }}
+            {{- if eq $smProvider "vault" }}
+            - name: VAULT_ADDR
+              value: {{ include "secure-mcp.vault.addr" . | quote }}
+            {{- if $tlsOn }}
+            - name: VAULT_CACERT
+              value: /etc/secure-mcp/tls/ca.crt
+            {{- end }}
+            - name: VAULT_MOUNT_POINT
+              value: {{ coalesce $cv.mountPoint .Values.vault.mountPoint "secret" | quote }}
+            - name: VAULT_KV_VERSION
+              value: {{ int (coalesce $cv.kvVersion .Values.vault.kvVersion 2) | quote }}
+            {{- if or $cv.namespace .Values.vault.namespace }}
+            - name: VAULT_NAMESPACE
+              value: {{ coalesce $cv.namespace .Values.vault.namespace | quote }}
+            {{- end }}
+            {{- if $k8sRole }}
+            - name: VAULT_K8S_ROLE
+              value: {{ $k8sRole | quote }}
+            {{- end }}
+            {{- if $arSecret }}
+            - name: VAULT_ROLE_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $arSecret }}
+                  key: {{ default "role-id" .Values.secretManager.approleRoleIdKey }}
+            - name: VAULT_SECRET_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $arSecret }}
+                  key: {{ default "secret-id" .Values.secretManager.approleSecretIdKey }}
+            {{- end }}
+            {{- if or (eq $tokCred.mode "existingSecret") (eq $tokCred.mode "fileContent") }}
+            - name: {{ $keyEnv }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ coalesce $cv.tokenExistingSecret (include "secure-mcp.vault.secretName" .) }}
+                  key: {{ default (include "secure-mcp.vault.secretKey" .) $cv.tokenExistingSecretKey }}
+            {{- else if eq $tokCred.mode "file" }}
+            - name: VAULT_TOKEN_FILE
+              value: {{ $tokCred.filePath | quote }}
+            {{- else if and (eq $tokCred.mode "env") (ne $tokCred.envVar $keyEnv) }}
+            - name: VAULT_TOKEN_ENV
+              value: {{ $tokCred.envVar | quote }}
+            {{- else if $exportVaultTokenFile }}
+            - name: VAULT_TOKEN_FILE
+              value: /run/mcp-secrets/vault-token
+            {{- end }}
+            - name: SECRET_MANAGER_KEY
+              value: {{ $keyEnv | quote }}
+            {{- else if .Values.secretManager.keyEnvVar }}
+            - name: SECRET_MANAGER_KEY
+              value: {{ $keyEnv | quote }}
+            {{- end }}
+            {{- if .Values.secretManager.projectId }}
+            - name: SECRET_PROJECT_ID
+              value: {{ .Values.secretManager.projectId | quote }}
+            {{- end }}
+            {{- if .Values.secretManager.clientIdSecret }}
+            - name: CLIENT_ID_SECRET
+              value: {{ .Values.secretManager.clientIdSecret | quote }}
+            {{- end }}
+            {{- if .Values.secretManager.clientSecretSecret }}
+            - name: CLIENT_SECRET_SECRET
+              value: {{ .Values.secretManager.clientSecretSecret | quote }}
+            {{- end }}
+            {{- end }}
+
+            {{- with .Values.server.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.server.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if ne .Values.server.transport "stdio" }}
+          {{- if .Values.livenessProbe }}
+          {{- $lp := deepCopy .Values.livenessProbe }}
+          {{- if and $tlsOn (hasKey $lp "httpGet") }}
+          {{- $_ := set $lp.httpGet "scheme" "HTTPS" }}
+          {{- end }}
+          livenessProbe:
+            {{- toYaml $lp | nindent 12 }}
+          {{- end }}
+          {{- if .Values.readinessProbe }}
+          {{- $rp := deepCopy .Values.readinessProbe }}
+          {{- if and $tlsOn (hasKey $rp "httpGet") }}
+          {{- $_ := set $rp.httpGet "scheme" "HTTPS" }}
+          {{- end }}
+          readinessProbe:
+            {{- toYaml $rp | nindent 12 }}
+          {{- end }}
+          {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if or $hasConfigMap $tlsOn $useVaultInit .Values.server.extraVolumeMounts }}
+          volumeMounts:
+            {{- if $hasConfigMap }}
+            - name: server-config
+              mountPath: /etc/secure-mcp
+              readOnly: true
+            {{- end }}
+            {{- if $tlsOn }}
+            - name: server-tls
+              mountPath: /etc/secure-mcp/tls
+              readOnly: true
+            {{- end }}
+            {{- if $useVaultInit }}
+            - name: vault-runtime-secrets
+              mountPath: /run/mcp-secrets
+              readOnly: true
+            {{- end }}
+            {{- with .Values.server.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+      {{- if or $hasConfigMap $tlsOn $useVaultInit .Values.server.extraVolumes }}
+      volumes:
+        {{- if $hasConfigMap }}
+        - name: server-config
+          configMap:
+            name: {{ include "secure-mcp.fullname" . }}-config
+        {{- end }}
+        {{- if $tlsOn }}
+        - name: server-tls
+          secret:
+            secretName: {{ include "secure-mcp.tls.serverSecretName" . }}
+        {{- end }}
+        {{- if $useVaultInit }}
+        {{- include "secure-mcp.vault.runtimeVolumes" . | nindent 8 }}
+        {{- end }}
+        {{- with .Values.server.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
