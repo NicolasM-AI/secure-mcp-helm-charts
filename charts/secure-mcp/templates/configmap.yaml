@@ -1,9 +1,8 @@
-{{- $dbType := include "secure-mcp.toolsDb.type" . -}}
 {{- $hasGatewayCfg := not (empty .Values.server.gatewayConfig) -}}
 {{- $hasFrontendAuthCfg := not (empty .Values.server.frontendAuthConfig) -}}
 {{- $hasAgentOnboardingCfg := not (empty .Values.server.agentOnboardingConfig) -}}
 {{- $hasServerCfg := not (empty .Values.server.serverConfig) -}}
-{{- $hasToolsJson := and (eq $dbType "json") (not (empty .Values.server.toolsJson)) -}}
+{{- $hasToolsJson := ne (include "secure-mcp.hasConfigMapToolsJson" .) "" -}}
 {{- if or $hasGatewayCfg $hasFrontendAuthCfg $hasAgentOnboardingCfg $hasServerCfg $hasToolsJson }}
 apiVersion: v1
 kind: ConfigMap

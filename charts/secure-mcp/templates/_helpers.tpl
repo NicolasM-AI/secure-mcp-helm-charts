@@ -596,6 +596,31 @@ vault.hashicorp.com/agent-inject-template-{{ .secretFileName }}: |
 {{- end }}
 
 {{/*
+Determine whether configmap.yaml should render tools.json for JSON registry mode.
+Renders tools.json when server.toolsJson is non-empty OR when toolsDatabase.type=="json"
+uses the default /etc/secure-mcp/tools.json path without a custom volume mount overriding it.
+*/}}
+{{- define "secure-mcp.hasConfigMapToolsJson" -}}
+{{- $dbType := include "secure-mcp.toolsDb.type" . -}}
+{{- if eq $dbType "json" -}}
+  {{- if not (empty .Values.server.toolsJson) -}}
+true
+  {{- else -}}
+    {{- $toolsPath := default "/etc/secure-mcp/tools.json" .Values.server.toolsPath -}}
+    {{- $customMounted := false -}}
+    {{- range .Values.server.extraVolumeMounts -}}
+      {{- if or (eq .mountPath "/etc/secure-mcp") (eq .mountPath $toolsPath) -}}
+        {{- $customMounted = true -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if and (eq $toolsPath "/etc/secure-mcp/tools.json") (not $customMounted) -}}
+true
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Agentless Vault initContainer fetching secrets over HTTPS into an in-memory tmpfs volume (/run/mcp-secrets).
 Expects: (dict "root" . "secrets" (list $cred1 ...) "exportTokenFile" true/false)
 */}}
@@ -605,7 +630,12 @@ Expects: (dict "root" . "secrets" (list $cred1 ...) "exportTokenFile" true/false
 {{- $v := $root.Values.vault -}}
 {{- $mount := trimAll "/" (default (default "secret" $v.mountPoint) $cv.mountPoint) -}}
 {{- $kvVer := int (default (default 2 $v.kvVersion) $cv.kvVersion) -}}
-{{- $authMethod := lower (default "kubernetes" $cv.authMethod) -}}
+{{- $rawAuthMethod := default "kubernetes" $cv.authMethod -}}
+{{- if and (not $cv.enabled) (not (empty $root.Values.secretManager.approleExistingSecret)) (empty $root.Values.secretManager.k8sRole) -}}
+{{- $rawAuthMethod = "approle" -}}
+{{- end -}}
+{{- $authMethod := lower $rawAuthMethod -}}
+{{- $effK8sRole := ternary (default "secure-mcp" (coalesce $cv.role $root.Values.secretManager.k8sRole)) (coalesce $root.Values.secretManager.k8sRole $cv.role "secure-mcp") (and (hasKey $cv "enabled") (eq (toString $cv.enabled) "true")) -}}
 {{- $authMount := trimAll "/" (default (ternary "approle" "kubernetes" (eq $authMethod "approle")) $cv.authMount) -}}
 {{- $vAddr := include "secure-mcp.credentials.vault.address" $root -}}
 {{- $hasCa := and (not $cv.tlsSkipVerify) (or (not (empty $cv.tlsSecretName)) $root.Values.tls.enabled) -}}
@@ -644,12 +674,12 @@ Expects: (dict "root" . "secrets" (list $cred1 ...) "exportTokenFile" true/false
       valueFrom:
         secretKeyRef:
           name: {{ $arSecret }}
-          key: {{ default "role-id" $cv.approleRoleIdKey }}
+          key: {{ coalesce $cv.approleRoleIdKey $root.Values.secretManager.approleRoleIdKey "role-id" }}
     - name: VAULT_SECRET_ID
       valueFrom:
         secretKeyRef:
           name: {{ $arSecret }}
-          key: {{ default "secret-id" $cv.approleSecretIdKey }}
+          key: {{ coalesce $cv.approleSecretIdKey $root.Values.secretManager.approleSecretIdKey "secret-id" }}
     {{- end }}
   {{- with $root.Values.server.extraEnvFrom }}
   envFrom:
@@ -661,18 +691,32 @@ Expects: (dict "root" . "secrets" (list $cred1 ...) "exportTokenFile" true/false
     - |
       set -eu
       umask 0077
+      {{- if $hasCa }}
+      if [ -f /vault-ca/ca.crt ]; then
+        cat /vault-ca/ca.crt > /run/mcp-secrets/.vault-ca-bundle.crt
+        for sys_ca in /etc/ssl/certs/ca-certificates.crt /etc/ssl/cert.pem /etc/pki/tls/certs/ca-bundle.crt; do
+          if [ -f "$sys_ca" ]; then
+            printf '\n' >> /run/mcp-secrets/.vault-ca-bundle.crt
+            cat "$sys_ca" >> /run/mcp-secrets/.vault-ca-bundle.crt
+            break
+          fi
+        done
+        chmod 0444 /run/mcp-secrets/.vault-ca-bundle.crt
+        export VAULT_CACERT="/run/mcp-secrets/.vault-ca-bundle.crt"
+      fi
+      {{- end }}
       i=0
-      until vault status >/dev/null 2>&1 || [ "$?" -eq 2 ]; do
+      until vault status >/dev/null 2>&1; do
         i=$((i + 1))
         if [ "$i" -ge 30 ]; then
-          echo "Timed out waiting for Vault at ${VAULT_ADDR}" >&2
+          echo "Timed out waiting for initialized and unsealed Vault at ${VAULT_ADDR}" >&2
           exit 1
         fi
         sleep 2
       done
       {{- if eq $authMethod "kubernetes" }}
       SA_JWT="$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)"
-      VAULT_TOKEN="$(vault write -field=token "auth/{{ $authMount }}/login" role={{ default "secure-mcp" $cv.role | quote }} jwt="$SA_JWT")"
+      VAULT_TOKEN="$(vault write -field=token "auth/{{ $authMount }}/login" role={{ $effK8sRole | quote }} jwt="$SA_JWT")"
       export VAULT_TOKEN
       {{- else if eq $authMethod "approle" }}
       VAULT_TOKEN="$(vault write -field=token "auth/{{ $authMount }}/login" role_id="$VAULT_ROLE_ID" secret_id="$VAULT_SECRET_ID")"
@@ -718,6 +762,9 @@ Expects: (dict "root" . "secrets" (list $cred1 ...) "exportTokenFile" true/false
 - name: vault-ca-tls
   secret:
     secretName: {{ default (include "secure-mcp.tls.caSecretName" .) $cv.tlsSecretName }}
+    items:
+      - key: ca.crt
+        path: ca.crt
 {{- end }}
 {{- end }}
 

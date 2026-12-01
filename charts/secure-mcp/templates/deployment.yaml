@@ -44,22 +44,14 @@
 {{- $useVaultAgent := and (gt (len $vaultSecrets) 0) $cv.agentInject -}}
 {{- $useVaultInit := and (or (gt (len $vaultSecrets) 0) $exportVaultTokenFile) (not $cv.agentInject) -}}
 
-{{- $needsRuntimeSecretResolve := and (empty .Values.server.command) (or
-  (has $rlCred.mode (list "vault" "file" "env"))
-  (has $obsCred.mode (list "vault" "file" "env"))
-  (has $dbCred.mode (list "vault" "file" "env"))
-  (has $tokCred.mode (list "file" "env"))
-  (has $cidCred.mode (list "vault" "file" "env"))
-  (has $csecCred.mode (list "vault" "file" "env"))
-  $exportVaultTokenFile
-) -}}
-
 {{- $hasGatewayCfg := not (empty .Values.server.gatewayConfig) -}}
 {{- $hasFrontendAuthCfg := not (empty .Values.server.frontendAuthConfig) -}}
 {{- $hasAgentOnboardingCfg := not (empty .Values.server.agentOnboardingConfig) -}}
 {{- $hasServerCfg := not (empty .Values.server.serverConfig) -}}
-{{- $hasToolsJson := and (eq $dbType "json") (not (empty .Values.server.toolsJson)) -}}
+{{- $hasToolsJson := ne (include "secure-mcp.hasConfigMapToolsJson" .) "" -}}
 {{- $hasConfigMap := or $hasGatewayCfg $hasFrontendAuthCfg $hasAgentOnboardingCfg $hasServerCfg $hasToolsJson -}}
+{{- $hasCustomVaultCa := and (eq $smProvider "vault") (not $cv.tlsSkipVerify) (not (empty $cv.tlsSecretName)) -}}
+{{- $hasVaultTokenSource := or (ne $tokCred.mode "none") $exportVaultTokenFile (not (empty $k8sRole)) -}}
 {{- $hasDeployedDb := and .Values.toolsDatabase.deploy (has $dbType (list "postgres" "mongodb" "redis")) -}}
 {{- $needsWaitInit := and .Values.waitForDependencies.enabled (or .Values.rateLimitCache.enabled $deployObsCache $hasDeployedDb .Values.vault.enabled) -}}
 apiVersion: apps/v1
@@ -163,12 +155,12 @@ spec:
           {{- if .Values.server.command }}
           command:
             {{- toYaml .Values.server.command | nindent 12 }}
-          {{- else if $needsRuntimeSecretResolve }}
+          {{- else }}
           command:
             - python3
             - -c
             - |
-              import os, re, sys, urllib.parse
+              import json, os, re, ssl, subprocess, sys, time, urllib.parse, urllib.request
 
               file_mappings = [
                   ("CLIENT_ID_FILE", "CLIENT_ID"),
@@ -194,25 +186,152 @@ spec:
                   if src_name and src_name in os.environ:
                       os.environ[target_env] = os.environ[src_name]
 
-              url_vars = (
-                  "RATE_LIMIT_CACHE_URL",
-                  "OBSERVABILITY_REDIS_URL",
-                  "POSTGRES_DSN",
-                  "MONGO_URI",
-                  "REDIS_URL",
-              )
+              url_pwd_mappings = [
+                  ("RATE_LIMIT_CACHE_URL", {{ $rlCred.envVar | quote }}),
+                  ("OBSERVABILITY_REDIS_URL", {{ $obsCred.envVar | quote }}),
+                  ("POSTGRES_DSN", {{ $dbCred.envVar | quote }}),
+                  ("MONGO_URI", {{ $dbCred.envVar | quote }}),
+                  ("REDIS_URL", {{ $dbCred.envVar | quote }}),
+              ]
               pattern = re.compile(r"\$\(([A-Za-z_][A-Za-z0-9_]*)\)")
-              for uvar in url_vars:
+              for uvar, pwd_env in url_pwd_mappings:
                   raw_url = os.environ.get(uvar)
-                  if raw_url and "$(" in raw_url:
+                  if not raw_url:
+                      continue
+                  if "$(" in raw_url:
                       def _repl(match):
                           vname = match.group(1)
                           if vname not in os.environ:
                               raise RuntimeError(f"Required secret environment variable '{vname}' for {uvar} is not set.")
                           return urllib.parse.quote(os.environ[vname], safe="")
                       os.environ[uvar] = pattern.sub(_repl, raw_url)
+                  elif pwd_env and os.environ.get(pwd_env):
+                      raw_pw = os.environ[pwd_env]
+                      enc_pw = urllib.parse.quote(raw_pw, safe="")
+                      if raw_pw != enc_pw and f":{raw_pw}@" in raw_url:
+                          os.environ[uvar] = raw_url.replace(f":{raw_pw}@", f":{enc_pw}@", 1)
 
-              os.execvp("uv", ["uv", "run", "server.py", *sys.argv[1:]])
+              orig_tls_ca = os.environ.get("TLS_CA_CERTS", "").strip()
+              extra_vault_ca = os.environ.get("MCP_EXTRA_VAULT_CA", "").strip()
+              custom_cas = [p for p in (orig_tls_ca, extra_vault_ca) if p and os.path.isfile(p)]
+              cli_extra_args = list(sys.argv[1:])
+              if custom_cas:
+                  if (
+                      os.environ.get("TLS_CLIENT_AUTH", "").strip().lower() in ("1", "true", "yes")
+                      and orig_tls_ca
+                      and os.path.isfile(orig_tls_ca)
+                      and "--tls-ca-certs" not in cli_extra_args
+                  ):
+                      cli_extra_args = ["--tls-ca-certs", orig_tls_ca, *cli_extra_args]
+                  sys_ca_candidates = (
+                      "/etc/ssl/certs/ca-certificates.crt",
+                      "/etc/pki/tls/certs/ca-bundle.crt",
+                      "/etc/ssl/cert.pem",
+                  )
+                  sys_ca = next((p for p in sys_ca_candidates if os.path.isfile(p)), None)
+                  bundle_parts = []
+                  for ca_path in ([sys_ca] if sys_ca else []) + custom_cas:
+                      with open(ca_path, "r", encoding="utf-8") as fh:
+                          content = fh.read().strip()
+                          if content and content not in bundle_parts:
+                              bundle_parts.append(content)
+                  if len(bundle_parts) > 1 or extra_vault_ca:
+                      try:
+                          bundle_file = "/tmp/secure-mcp-ca-bundle.crt"
+                          with open(bundle_file, "w", encoding="utf-8") as out_fh:
+                              out_fh.write("\n\n".join(bundle_parts) + "\n")
+                          os.environ["SSL_CERT_FILE"] = bundle_file
+                          os.environ["REQUESTS_CA_BUNDLE"] = bundle_file
+                          if orig_tls_ca:
+                              os.environ["TLS_CA_CERTS"] = bundle_file
+                          if os.environ.get("VAULT_CACERT") or extra_vault_ca:
+                              os.environ["VAULT_CACERT"] = bundle_file
+                      except OSError:
+                          if extra_vault_ca and not os.environ.get("VAULT_CACERT"):
+                              os.environ["VAULT_CACERT"] = extra_vault_ca
+
+              key_env = os.environ.get("SECRET_MANAGER_KEY", "").strip() or "VAULT_TOKEN"
+              if (
+                  os.environ.get("SECRET_MANAGER_PROVIDER", "").strip().lower() == "vault"
+                  and (os.environ.get("CLIENT_ID_SECRET") or os.environ.get("CLIENT_SECRET_SECRET"))
+                  and not os.environ.get(key_env)
+                  and not (os.environ.get("VAULT_ROLE_ID") and os.environ.get("VAULT_SECRET_ID"))
+                  and os.environ.get("VAULT_K8S_ROLE")
+              ):
+                  sa_tok_file = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+                  if os.path.isfile(sa_tok_file):
+                      with open(sa_tok_file, "r", encoding="utf-8") as fh:
+                          sa_jwt = fh.read().strip()
+                      v_addr = os.environ.get("VAULT_ADDR", "http://127.0.0.1:8200").rstrip("/")
+                      k8s_mount = os.environ.get("VAULT_K8S_MOUNT", "kubernetes").strip("/")
+                      v_hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
+                      if os.environ.get("VAULT_NAMESPACE"):
+                          v_hdrs["X-Vault-Namespace"] = os.environ["VAULT_NAMESPACE"]
+                      login_req = urllib.request.Request(
+                          f"{v_addr}/v1/auth/{k8s_mount}/login",
+                          data=json.dumps({"role": os.environ["VAULT_K8S_ROLE"], "jwt": sa_jwt}).encode("utf-8"),
+                          headers=v_hdrs,
+                          method="POST",
+                      )
+                      v_ctx = None
+                      if v_addr.lower().startswith("https://"):
+                          if os.environ.get("VAULT_SKIP_VERIFY", "").strip().lower() in ("1", "true", "yes"):
+                              v_ctx = ssl._create_unverified_context()
+                          else:
+                              v_ca = os.environ.get("VAULT_CACERT") or os.environ.get("SSL_CERT_FILE")
+                              v_ctx = ssl.create_default_context(cafile=v_ca if v_ca and os.path.isfile(v_ca) else None)
+                      with urllib.request.urlopen(login_req, context=v_ctx, timeout=15) as resp:
+                          v_body = json.loads(resp.read().decode("utf-8"))
+                          client_tok = (v_body.get("auth") or {}).get("client_token", "")
+                          if client_tok:
+                              os.environ[key_env] = client_tok
+
+              venv_candidates = (
+                  "/app/.venv/bin/python",
+                  os.path.join(os.getcwd(), ".venv", "bin", "python"),
+              )
+              target_py = next((p for p in venv_candidates if os.path.isfile(p) and os.access(p, os.X_OK)), sys.executable)
+
+              {{- if .Values.waitForDependencies.enabled }}
+              reg_src = os.environ.get("REGISTRY_SOURCE", "").strip().lower()
+              if reg_src in ("postgres", "postgre", "postgresql", "mongodb", "mongo", "redis"):
+                  probe_code = (
+                      "import os, sys\n"
+                      "src = os.environ.get('REGISTRY_SOURCE', '').lower()\n"
+                      "if src in ('postgres', 'postgre', 'postgresql') and os.environ.get('POSTGRES_DSN'):\n"
+                      "    try:\n"
+                      "        import psycopg as pg\n"
+                      "    except ImportError:\n"
+                      "        import psycopg2 as pg\n"
+                      "    tbl = os.environ.get('POSTGRES_TABLE', 'tools')\n"
+                      "    conn = pg.connect(os.environ['POSTGRES_DSN'])\n"
+                      "    with conn.cursor() as cur:\n"
+                      "        cur.execute(f'SELECT 1 FROM {tbl} LIMIT 0')\n"
+                      "    conn.close()\n"
+                      "elif src in ('mongodb', 'mongo') and os.environ.get('MONGO_URI'):\n"
+                      "    import pymongo\n"
+                      "    cli = pymongo.MongoClient(os.environ['MONGO_URI'], serverSelectionTimeoutMS=3000)\n"
+                      "    cli.admin.command('ping')\n"
+                      "    cli.close()\n"
+                      "elif src == 'redis' and os.environ.get('REDIS_URL'):\n"
+                      "    import redis\n"
+                      "    r = redis.from_url(os.environ['REDIS_URL'])\n"
+                      "    r.ping()\n"
+                      "    r.close()\n"
+                  )
+                  for attempt in range(15):
+                      res = subprocess.run([target_py, "-c", probe_code], capture_output=True, text=True)
+                      if res.returncode == 0:
+                          break
+                      if attempt == 14:
+                          sys.stderr.write(f"Database readiness check failed: {res.stderr}\n")
+                      time.sleep(1)
+              {{- end }}
+
+              server_script = "server.py" if os.path.isfile("server.py") else "/app/server.py"
+              # Execute server.py directly with the project virtualenv Python (never `uv run server.py`,
+              # which triggers PEP 723 isolated script resolution and omits pyproject.toml dependencies).
+              os.execv(target_py, [target_py, server_script, *cli_extra_args])
           {{- end }}
           {{- if .Values.server.extraArgs }}
           args:
@@ -307,6 +426,10 @@ spec:
             {{- end }}
 
             {{- /* Rate-Limiting Cache (Redis or Valkey) */}}
+            {{- if $cacheUrl }}
+            - name: RATE_LIMIT_CACHE_URL
+              value: {{ $cacheUrl | quote }}
+            {{- end }}
             {{- if and .Values.rateLimitCache.enabled .Values.rateLimitCache.auth.enabled }}
             {{- if or (eq $rlCred.mode "existingSecret") (eq $rlCred.mode "fileContent") }}
             - name: {{ $rlCred.envVar }}
@@ -319,14 +442,14 @@ spec:
               value: {{ $rlCred.filePath | quote }}
             {{- end }}
             {{- end }}
-            {{- if $cacheUrl }}
-            - name: RATE_LIMIT_CACHE_URL
-              value: {{ $cacheUrl | quote }}
-            {{- end }}
 
             {{- /* Separate Observability Cache (Redis or Valkey) */}}
             - name: OBSERVABILITY_ENABLED
               value: {{ ternary "true" "false" .Values.observability.enabled | quote }}
+            {{- if $obsCacheUrl }}
+            - name: OBSERVABILITY_REDIS_URL
+              value: {{ $obsCacheUrl | quote }}
+            {{- end }}
             {{- if and $deployObsCache .Values.observabilityCache.auth.enabled }}
             {{- if or (eq $obsCred.mode "existingSecret") (eq $obsCred.mode "fileContent") }}
             - name: {{ $obsCred.envVar }}
@@ -339,15 +462,17 @@ spec:
               value: {{ $obsCred.filePath | quote }}
             {{- end }}
             {{- end }}
-            {{- if $obsCacheUrl }}
-            - name: OBSERVABILITY_REDIS_URL
-              value: {{ $obsCacheUrl | quote }}
-            {{- end }}
 
             {{- /* Tools Database (PostgreSQL+pgvector, MongoDB, Redis, JSON, Memory) */}}
             - name: REGISTRY_SOURCE
               value: {{ $dbType | quote }}
             {{- if eq $dbType "postgres" }}
+            - name: POSTGRES_DSN
+              value: {{ include "secure-mcp.toolsDb.postgres.dsn" . | quote }}
+            - name: POSTGRES_TABLE
+              value: {{ default "tools" .Values.toolsDatabase.postgres.table | quote }}
+            - name: POSTGRES_VECTOR_COLUMN
+              value: {{ default "embedding" .Values.toolsDatabase.postgres.vectorColumn | quote }}
             {{- if .Values.toolsDatabase.deploy }}
             {{- if or (eq $dbCred.mode "existingSecret") (eq $dbCred.mode "fileContent") }}
             - name: {{ $dbCred.envVar }}
@@ -360,13 +485,13 @@ spec:
               value: {{ $dbCred.filePath | quote }}
             {{- end }}
             {{- end }}
-            - name: POSTGRES_DSN
-              value: {{ include "secure-mcp.toolsDb.postgres.dsn" . | quote }}
-            - name: POSTGRES_TABLE
-              value: {{ default "tools" .Values.toolsDatabase.postgres.table | quote }}
-            - name: POSTGRES_VECTOR_COLUMN
-              value: {{ default "embedding" .Values.toolsDatabase.postgres.vectorColumn | quote }}
             {{- else if eq $dbType "mongodb" }}
+            - name: MONGO_URI
+              value: {{ include "secure-mcp.toolsDb.mongodb.uri" . | quote }}
+            - name: MONGO_DB
+              value: {{ default "mcp" .Values.toolsDatabase.mongodb.auth.database | quote }}
+            - name: MONGO_COLLECTION
+              value: {{ default "tools" .Values.toolsDatabase.mongodb.auth.collection | quote }}
             {{- if and .Values.toolsDatabase.deploy .Values.toolsDatabase.mongodb.auth.enabled }}
             {{- if or (eq $dbCred.mode "existingSecret") (eq $dbCred.mode "fileContent") }}
             - name: {{ $dbCred.envVar }}
@@ -379,13 +504,11 @@ spec:
               value: {{ $dbCred.filePath | quote }}
             {{- end }}
             {{- end }}
-            - name: MONGO_URI
-              value: {{ include "secure-mcp.toolsDb.mongodb.uri" . | quote }}
-            - name: MONGO_DB
-              value: {{ default "mcp" .Values.toolsDatabase.mongodb.auth.database | quote }}
-            - name: MONGO_COLLECTION
-              value: {{ default "tools" .Values.toolsDatabase.mongodb.auth.collection | quote }}
             {{- else if eq $dbType "redis" }}
+            - name: REDIS_URL
+              value: {{ include "secure-mcp.toolsDb.redis.url" . | quote }}
+            - name: REDIS_COLLECTION
+              value: {{ default "tools" .Values.toolsDatabase.redis.collection | quote }}
             {{- if and .Values.toolsDatabase.deploy .Values.toolsDatabase.redis.auth.enabled }}
             {{- if or (eq $dbCred.mode "existingSecret") (eq $dbCred.mode "fileContent") }}
             - name: {{ $dbCred.envVar }}
@@ -398,10 +521,6 @@ spec:
               value: {{ $dbCred.filePath | quote }}
             {{- end }}
             {{- end }}
-            - name: REDIS_URL
-              value: {{ include "secure-mcp.toolsDb.redis.url" . | quote }}
-            - name: REDIS_COLLECTION
-              value: {{ default "tools" .Values.toolsDatabase.redis.collection | quote }}
             {{- else if eq $dbType "json" }}
             - name: TOOLS_PATH
               value: {{ default "/etc/secure-mcp/tools.json" .Values.server.toolsPath | quote }}
@@ -414,9 +533,19 @@ spec:
             {{- if eq $smProvider "vault" }}
             - name: VAULT_ADDR
               value: {{ include "secure-mcp.vault.addr" . | quote }}
-            {{- if $tlsOn }}
+            {{- if $cv.tlsSkipVerify }}
+            - name: VAULT_SKIP_VERIFY
+              value: "true"
+            {{- else if $tlsOn }}
             - name: VAULT_CACERT
               value: /etc/secure-mcp/tls/ca.crt
+            {{- else if $hasCustomVaultCa }}
+            - name: VAULT_CACERT
+              value: /etc/secure-mcp/vault-tls/ca.crt
+            {{- end }}
+            {{- if $hasCustomVaultCa }}
+            - name: MCP_EXTRA_VAULT_CA
+              value: /etc/secure-mcp/vault-tls/ca.crt
             {{- end }}
             - name: VAULT_MOUNT_POINT
               value: {{ coalesce $cv.mountPoint .Values.vault.mountPoint "secret" | quote }}
@@ -429,18 +558,22 @@ spec:
             {{- if $k8sRole }}
             - name: VAULT_K8S_ROLE
               value: {{ $k8sRole | quote }}
+            {{- if $cv.authMount }}
+            - name: VAULT_K8S_MOUNT
+              value: {{ $cv.authMount | quote }}
+            {{- end }}
             {{- end }}
             {{- if $arSecret }}
             - name: VAULT_ROLE_ID
               valueFrom:
                 secretKeyRef:
                   name: {{ $arSecret }}
-                  key: {{ default "role-id" .Values.secretManager.approleRoleIdKey }}
+                  key: {{ coalesce $cv.approleRoleIdKey .Values.secretManager.approleRoleIdKey "role-id" }}
             - name: VAULT_SECRET_ID
               valueFrom:
                 secretKeyRef:
                   name: {{ $arSecret }}
-                  key: {{ default "secret-id" .Values.secretManager.approleSecretIdKey }}
+                  key: {{ coalesce $cv.approleSecretIdKey .Values.secretManager.approleSecretIdKey "secret-id" }}
             {{- end }}
             {{- if or (eq $tokCred.mode "existingSecret") (eq $tokCred.mode "fileContent") }}
             - name: {{ $keyEnv }}
@@ -458,9 +591,11 @@ spec:
             - name: VAULT_TOKEN_FILE
               value: /run/mcp-secrets/vault-token
             {{- end }}
+            {{- if or $hasVaultTokenSource (empty $arSecret) }}
             - name: SECRET_MANAGER_KEY
               value: {{ $keyEnv | quote }}
-            {{- else if .Values.secretManager.keyEnvVar }}
+            {{- end }}
+            {{- else if and .Values.secretManager.keyEnvVar (ne $keyEnv "VAULT_TOKEN") }}
             - name: SECRET_MANAGER_KEY
               value: {{ $keyEnv | quote }}
             {{- end }}
@@ -489,7 +624,14 @@ spec:
           {{- if .Values.livenessProbe }}
           {{- $lp := deepCopy .Values.livenessProbe }}
           {{- if and $tlsOn (hasKey $lp "httpGet") }}
+          {{- if .Values.tls.clientAuth }}
+          {{- $lpPath := default "/healthz" $lp.httpGet.path }}
+          {{- $lpTimeout := int (default 5 $lp.timeoutSeconds) }}
+          {{- $_ := unset $lp "httpGet" }}
+          {{- $_ := set $lp "exec" (dict "command" (list "python3" "-c" (printf "import ssl, urllib.request; ctx = ssl.create_default_context(cafile='/etc/secure-mcp/tls/ca.crt'); ctx.load_cert_chain('/etc/secure-mcp/tls/tls.crt', '/etc/secure-mcp/tls/tls.key'); r = urllib.request.urlopen('https://127.0.0.1:%d%s', context=ctx, timeout=%d); assert 200 <= r.status < 400" (int .Values.server.port) $lpPath $lpTimeout))) }}
+          {{- else }}
           {{- $_ := set $lp.httpGet "scheme" "HTTPS" }}
+          {{- end }}
           {{- end }}
           livenessProbe:
             {{- toYaml $lp | nindent 12 }}
@@ -497,7 +639,14 @@ spec:
           {{- if .Values.readinessProbe }}
           {{- $rp := deepCopy .Values.readinessProbe }}
           {{- if and $tlsOn (hasKey $rp "httpGet") }}
+          {{- if .Values.tls.clientAuth }}
+          {{- $rpPath := default "/readyz" $rp.httpGet.path }}
+          {{- $rpTimeout := int (default 5 $rp.timeoutSeconds) }}
+          {{- $_ := unset $rp "httpGet" }}
+          {{- $_ := set $rp "exec" (dict "command" (list "python3" "-c" (printf "import ssl, urllib.request; ctx = ssl.create_default_context(cafile='/etc/secure-mcp/tls/ca.crt'); ctx.load_cert_chain('/etc/secure-mcp/tls/tls.crt', '/etc/secure-mcp/tls/tls.key'); r = urllib.request.urlopen('https://127.0.0.1:%d%s', context=ctx, timeout=%d); assert 200 <= r.status < 400" (int .Values.server.port) $rpPath $rpTimeout))) }}
+          {{- else }}
           {{- $_ := set $rp.httpGet "scheme" "HTTPS" }}
+          {{- end }}
           {{- end }}
           readinessProbe:
             {{- toYaml $rp | nindent 12 }}
@@ -507,7 +656,7 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- if or $hasConfigMap $tlsOn $useVaultInit .Values.server.extraVolumeMounts }}
+          {{- if or $hasConfigMap $tlsOn $hasCustomVaultCa $useVaultInit .Values.server.extraVolumeMounts }}
           volumeMounts:
             {{- if $hasConfigMap }}
             - name: server-config
@@ -519,6 +668,11 @@ spec:
               mountPath: /etc/secure-mcp/tls
               readOnly: true
             {{- end }}
+            {{- if $hasCustomVaultCa }}
+            - name: server-vault-ca
+              mountPath: /etc/secure-mcp/vault-tls
+              readOnly: true
+            {{- end }}
             {{- if $useVaultInit }}
             - name: vault-runtime-secrets
               mountPath: /run/mcp-secrets
@@ -528,7 +682,7 @@ spec:
             {{- toYaml . | nindent 12 }}
             {{- end }}
           {{- end }}
-      {{- if or $hasConfigMap $tlsOn $useVaultInit .Values.server.extraVolumes }}
+      {{- if or $hasConfigMap $tlsOn $hasCustomVaultCa $useVaultInit .Values.server.extraVolumes }}
       volumes:
         {{- if $hasConfigMap }}
         - name: server-config
@@ -539,6 +693,14 @@ spec:
         - name: server-tls
           secret:
             secretName: {{ include "secure-mcp.tls.serverSecretName" . }}
+        {{- end }}
+        {{- if $hasCustomVaultCa }}
+        - name: server-vault-ca
+          secret:
+            secretName: {{ $cv.tlsSecretName }}
+            items:
+              - key: ca.crt
+                path: ca.crt
         {{- end }}
         {{- if $useVaultInit }}
         {{- include "secure-mcp.vault.runtimeVolumes" . | nindent 8 }}

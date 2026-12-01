@@ -88,9 +88,11 @@ flowchart LR
 3. **Vault Secret Retrieval (Optional)**:
    - **Agentless mode (`credentials.vault.agentInject=false`, default)**: A `fetch-vault-secrets` initContainer authenticates to Vault (`kubernetes`, `approle`, or `token`) over HTTPS and writes secrets strictly to an in-memory tmpfs volume (`emptyDir: { medium: Memory }` mounted at `/run/mcp-secrets/*`) with `0444` permissions and `umask 0077`.
    - **Injector mode (`credentials.vault.agentInject=true`)**: Renders `vault.hashicorp.com/agent-inject-*` pod annotations so HashiCorp Vault Agent Sidecar renders secrets into `/vault/secrets/*`.
-4. **Runtime Secret & URL Interpolation**: When file, environment-pointer, or Vault credentials are active (and `server.command` is not overridden), the server container runs a minimal Python bootstrap wrapper before `os.execvp("uv", ["uv", "run", "server.py", ...])`:
+4. **Runtime Bootstrap, CA Trust Merging & Direct Virtualenv Execution**: Whenever `server.command` is not overridden, the server container executes a lightweight Python bootstrap before replacing PID 1 with `/app/.venv/bin/python server.py` via `os.execv` (bypassing `uv run server.py` PEP 723 isolated script resolution so all `pyproject.toml` dependencies are loaded offline):
    - Reads secret files (`*_FILE`) or indirect env var pointers (`*_ENV`) into process environment variables.
-   - URL-encodes (`urllib.parse.quote`) and interpolates `$(ENV_VAR)` placeholders inside `RATE_LIMIT_CACHE_URL`, `OBSERVABILITY_REDIS_URL`, `POSTGRES_DSN`, `MONGO_URI`, and `REDIS_URL` so special characters in passwords never break DSN parsing.
+   - URL-encodes (`urllib.parse.quote`) and interpolates `$(ENV_VAR)` placeholders (as well as kubelet-expanded credentials) inside `RATE_LIMIT_CACHE_URL`, `OBSERVABILITY_REDIS_URL`, `POSTGRES_DSN`, `MONGO_URI`, and `REDIS_URL` so special characters (`/`, `+`, `=`, `@`, `:`, `#`) in passwords never break DSN/URI parsing.
+   - Merges the Cluster CA (and any custom Vault CA) with system Root CAs into `/tmp/secure-mcp-ca-bundle.crt` so both internal TLS services and public HTTPS endpoints verify cleanly, while preserving strict Cluster-CA client verification when `tls.clientAuth=true`.
+   - Verifies backing database readiness (`postgres` table existence, `mongodb` ping, or `redis` ping) when `waitForDependencies.enabled=true` before starting `server.py`.
 
 ---
 

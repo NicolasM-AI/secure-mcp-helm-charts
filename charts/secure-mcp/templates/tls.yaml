@@ -2,7 +2,14 @@
 {{- $ns := .Release.Namespace -}}
 {{- $caDays := int (default 3650 .Values.tls.caValidityDays) -}}
 {{- $certDays := int (default 365 .Values.tls.certValidityDays) -}}
-{{- $ca := genCA (printf "%s-cluster-ca" (include "secure-mcp.fullname" .)) $caDays -}}
+{{- $caSecretName := include "secure-mcp.tls.caSecretName" . -}}
+{{- $existingCa := lookup "v1" "Secret" $ns $caSecretName -}}
+{{- $ca := dict -}}
+{{- if and $existingCa (hasKey $existingCa "data") (hasKey $existingCa.data "ca.crt") (hasKey $existingCa.data "tls.key") -}}
+{{- $ca = buildCustomCert (index $existingCa.data "ca.crt") (index $existingCa.data "tls.key") -}}
+{{- else -}}
+{{- $ca = genCA (printf "%s-cluster-ca" (include "secure-mcp.fullname" .)) $caDays -}}
+{{- end -}}
 {{- $dbType := include "secure-mcp.toolsDb.type" . -}}
 {{- $deployObsCache := include "secure-mcp.observabilityCache.shouldDeploy" . -}}
 
@@ -11,16 +18,20 @@
 apiVersion: v1
 kind: Secret
 metadata:
-  name: {{ include "secure-mcp.tls.caSecretName" . }}
+  name: {{ $caSecretName }}
   labels:
     {{- include "secure-mcp.labels" . | nindent 4 }}
     app.kubernetes.io/component: tls-ca
 type: Opaque
 data:
   ca.crt: {{ $ca.Cert | b64enc | quote }}
+  tls.crt: {{ $ca.Cert | b64enc | quote }}
+  tls.key: {{ $ca.Key | b64enc | quote }}
 {{- end }}
 
 {{- if not .Values.tls.serverExistingSecret }}
+{{- $srvSecName := include "secure-mcp.tls.serverSecretName" . -}}
+{{- $existingSrv := lookup "v1" "Secret" $ns $srvSecName -}}
 {{- $srvSvc := include "secure-mcp.fullname" . -}}
 {{- $srvAlt := list $srvSvc (printf "%s.%s" $srvSvc $ns) (printf "%s.%s.svc" $srvSvc $ns) (printf "%s.%s.svc.cluster.local" $srvSvc $ns) "localhost" -}}
 {{- range .Values.ingress.hosts }}
@@ -33,18 +44,26 @@ data:
 apiVersion: v1
 kind: Secret
 metadata:
-  name: {{ include "secure-mcp.tls.serverSecretName" . }}
+  name: {{ $srvSecName }}
   labels:
     {{- include "secure-mcp.labels" . | nindent 4 }}
     app.kubernetes.io/component: server
 type: kubernetes.io/tls
 data:
+  {{- if and $existingSrv (hasKey $existingSrv "data") (hasKey $existingSrv.data "tls.crt") (hasKey $existingSrv.data "tls.key") (eq (default "" (index $existingSrv.data "ca.crt")) ($ca.Cert | b64enc)) }}
+  tls.crt: {{ index $existingSrv.data "tls.crt" | quote }}
+  tls.key: {{ index $existingSrv.data "tls.key" | quote }}
+  ca.crt: {{ $ca.Cert | b64enc | quote }}
+  {{- else }}
   tls.crt: {{ $srvCert.Cert | b64enc | quote }}
   tls.key: {{ $srvCert.Key | b64enc | quote }}
   ca.crt: {{ $ca.Cert | b64enc | quote }}
+  {{- end }}
 {{- end }}
 
 {{- if and .Values.rateLimitCache.enabled (not .Values.tls.rateLimitCacheExistingSecret) }}
+{{- $rlSecName := include "secure-mcp.tls.rateLimitCacheSecretName" . -}}
+{{- $existingRl := lookup "v1" "Secret" $ns $rlSecName -}}
 {{- $rlSvc := include "secure-mcp.rateLimitCache.fullname" . -}}
 {{- $rlAlt := list $rlSvc (printf "%s.%s" $rlSvc $ns) (printf "%s.%s.svc" $rlSvc $ns) (printf "%s.%s.svc.cluster.local" $rlSvc $ns) "localhost" -}}
 {{- $rlCert := genSignedCert $rlSvc (list "127.0.0.1") $rlAlt $certDays $ca }}
@@ -52,18 +71,26 @@ data:
 apiVersion: v1
 kind: Secret
 metadata:
-  name: {{ include "secure-mcp.tls.rateLimitCacheSecretName" . }}
+  name: {{ $rlSecName }}
   labels:
     {{- include "secure-mcp.labels" . | nindent 4 }}
     app.kubernetes.io/component: rate-limit-cache
 type: kubernetes.io/tls
 data:
+  {{- if and $existingRl (hasKey $existingRl "data") (hasKey $existingRl.data "tls.crt") (hasKey $existingRl.data "tls.key") (eq (default "" (index $existingRl.data "ca.crt")) ($ca.Cert | b64enc)) }}
+  tls.crt: {{ index $existingRl.data "tls.crt" | quote }}
+  tls.key: {{ index $existingRl.data "tls.key" | quote }}
+  ca.crt: {{ $ca.Cert | b64enc | quote }}
+  {{- else }}
   tls.crt: {{ $rlCert.Cert | b64enc | quote }}
   tls.key: {{ $rlCert.Key | b64enc | quote }}
   ca.crt: {{ $ca.Cert | b64enc | quote }}
+  {{- end }}
 {{- end }}
 
 {{- if and $deployObsCache (not .Values.tls.observabilityCacheExistingSecret) }}
+{{- $obsSecName := include "secure-mcp.tls.observabilityCacheSecretName" . -}}
+{{- $existingObs := lookup "v1" "Secret" $ns $obsSecName -}}
 {{- $obsSvc := include "secure-mcp.observabilityCache.fullname" . -}}
 {{- $obsAlt := list $obsSvc (printf "%s.%s" $obsSvc $ns) (printf "%s.%s.svc" $obsSvc $ns) (printf "%s.%s.svc.cluster.local" $obsSvc $ns) "localhost" -}}
 {{- $obsCert := genSignedCert $obsSvc (list "127.0.0.1") $obsAlt $certDays $ca }}
@@ -71,18 +98,26 @@ data:
 apiVersion: v1
 kind: Secret
 metadata:
-  name: {{ include "secure-mcp.tls.observabilityCacheSecretName" . }}
+  name: {{ $obsSecName }}
   labels:
     {{- include "secure-mcp.labels" . | nindent 4 }}
     app.kubernetes.io/component: observability-cache
 type: kubernetes.io/tls
 data:
+  {{- if and $existingObs (hasKey $existingObs "data") (hasKey $existingObs.data "tls.crt") (hasKey $existingObs.data "tls.key") (eq (default "" (index $existingObs.data "ca.crt")) ($ca.Cert | b64enc)) }}
+  tls.crt: {{ index $existingObs.data "tls.crt" | quote }}
+  tls.key: {{ index $existingObs.data "tls.key" | quote }}
+  ca.crt: {{ $ca.Cert | b64enc | quote }}
+  {{- else }}
   tls.crt: {{ $obsCert.Cert | b64enc | quote }}
   tls.key: {{ $obsCert.Key | b64enc | quote }}
   ca.crt: {{ $ca.Cert | b64enc | quote }}
+  {{- end }}
 {{- end }}
 
 {{- if and .Values.toolsDatabase.deploy (has $dbType (list "postgres" "mongodb" "redis")) (not .Values.tls.toolsDatabaseExistingSecret) }}
+{{- $dbSecName := include "secure-mcp.tls.toolsDbSecretName" . -}}
+{{- $existingDb := lookup "v1" "Secret" $ns $dbSecName -}}
 {{- $dbSvc := "" -}}
 {{- if eq $dbType "postgres" -}}
 {{- $dbSvc = include "secure-mcp.toolsDb.postgres.fullname" . -}}
@@ -97,19 +132,28 @@ data:
 apiVersion: v1
 kind: Secret
 metadata:
-  name: {{ include "secure-mcp.tls.toolsDbSecretName" . }}
+  name: {{ $dbSecName }}
   labels:
     {{- include "secure-mcp.labels" . | nindent 4 }}
     app.kubernetes.io/component: tools-db-tls
 type: kubernetes.io/tls
 data:
+  {{- if and $existingDb (hasKey $existingDb "data") (hasKey $existingDb.data "tls.crt") (hasKey $existingDb.data "tls.key") (hasKey $existingDb.data "combined.pem") (eq (default "" (index $existingDb.data "ca.crt")) ($ca.Cert | b64enc)) }}
+  tls.crt: {{ index $existingDb.data "tls.crt" | quote }}
+  tls.key: {{ index $existingDb.data "tls.key" | quote }}
+  ca.crt: {{ $ca.Cert | b64enc | quote }}
+  combined.pem: {{ index $existingDb.data "combined.pem" | quote }}
+  {{- else }}
   tls.crt: {{ $dbCert.Cert | b64enc | quote }}
   tls.key: {{ $dbCert.Key | b64enc | quote }}
   ca.crt: {{ $ca.Cert | b64enc | quote }}
   combined.pem: {{ printf "%s\n%s" $dbCert.Cert $dbCert.Key | b64enc | quote }}
+  {{- end }}
 {{- end }}
 
 {{- if and .Values.vault.enabled (not .Values.tls.vaultExistingSecret) }}
+{{- $vaultSecName := include "secure-mcp.tls.vaultSecretName" . -}}
+{{- $existingVault := lookup "v1" "Secret" $ns $vaultSecName -}}
 {{- $vaultSvc := include "secure-mcp.vault.fullname" . -}}
 {{- $vaultAlt := list $vaultSvc (printf "%s.%s" $vaultSvc $ns) (printf "%s.%s.svc" $vaultSvc $ns) (printf "%s.%s.svc.cluster.local" $vaultSvc $ns) "localhost" -}}
 {{- $vaultCert := genSignedCert $vaultSvc (list "127.0.0.1") $vaultAlt $certDays $ca }}
@@ -117,14 +161,20 @@ data:
 apiVersion: v1
 kind: Secret
 metadata:
-  name: {{ include "secure-mcp.tls.vaultSecretName" . }}
+  name: {{ $vaultSecName }}
   labels:
     {{- include "secure-mcp.labels" . | nindent 4 }}
     app.kubernetes.io/component: vault
 type: kubernetes.io/tls
 data:
+  {{- if and $existingVault (hasKey $existingVault "data") (hasKey $existingVault.data "tls.crt") (hasKey $existingVault.data "tls.key") (eq (default "" (index $existingVault.data "ca.crt")) ($ca.Cert | b64enc)) }}
+  tls.crt: {{ index $existingVault.data "tls.crt" | quote }}
+  tls.key: {{ index $existingVault.data "tls.key" | quote }}
+  ca.crt: {{ $ca.Cert | b64enc | quote }}
+  {{- else }}
   tls.crt: {{ $vaultCert.Cert | b64enc | quote }}
   tls.key: {{ $vaultCert.Key | b64enc | quote }}
   ca.crt: {{ $ca.Cert | b64enc | quote }}
+  {{- end }}
 {{- end }}
 {{- end }}

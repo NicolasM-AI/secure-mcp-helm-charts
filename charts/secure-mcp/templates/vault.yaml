@@ -193,6 +193,12 @@ spec:
                   - sh
                   - -c
                   - |
+                    {{- if eq $tokCred.mode "file" }}
+                    VAULT_TOKEN="$(tr -d '\r\n' < {{ $tokCred.filePath | quote }})"
+                    export VAULT_TOKEN
+                    {{- else if eq $tokCred.mode "env" }}
+                    {{ printf "VAULT_TOKEN=\"${%s}\"; export VAULT_TOKEN" $tokCred.envVar }}
+                    {{- end }}
                     i=0
                     while [ "$i" -lt 30 ]; do
                       if vault status >/dev/null 2>&1; then
