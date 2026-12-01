@@ -1,0 +1,51 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: mcp-prod
+
+helmGlobals:
+  chartHome: charts
+
+helmCharts:
+  - name: secure-mcp
+    releaseName: secure-mcp
+    namespace: mcp-prod
+    valuesInline:
+      # Zero-cleartext credential references (pre-create these Secrets in `mcp-prod`
+      # or switch `credentials.source` to `vault`).
+      credentials:
+        source: existingSecret
+      observabilityCache:
+        auth:
+          existingSecret: mcp-obs-secret
+          existingSecretPasswordKey: observability-cache-password
+      rateLimitCache:
+        auth:
+          existingSecret: mcp-rl-secret
+          existingSecretPasswordKey: cache-password
+      toolsDatabase:
+        postgres:
+          auth:
+            existingSecret: mcp-pg-secret
+            existingSecretPasswordKey: postgres-password
+      vault:
+        auth:
+          existingSecret: mcp-vault-secret
+          existingSecretTokenKey: vault-token
+      # Optional OAuth2 client credentials Secret:
+      # server:
+      #   oauth:
+      #     existingSecret: mcp-oauth-secret
+      #     clientIdKey: client-id
+      #     clientSecretKey: client-secret
+
+      # Disable offline Helm TLS regeneration so Config Sync hydration stays deterministic;
+      # supply persistent TLS Secrets (e.g., via cert-manager or one-time bootstrap).
+      tls:
+        autoGenerate: false
+        caExistingSecret: secure-mcp-ca-tls
+        serverExistingSecret: secure-mcp-server-tls
+        rateLimitCacheExistingSecret: secure-mcp-rate-limit-cache-tls
+        observabilityCacheExistingSecret: secure-mcp-observability-cache-tls
+        toolsDatabaseExistingSecret: secure-mcp-tools-db-tls
+        vaultExistingSecret: secure-mcp-vault-tls

@@ -448,6 +448,25 @@ class TestSeparatedHelmChartAndServerStartup(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
+    @unittest.skipUnless(shutil.which("kustomize"), "kustomize CLI is required")
+    def test_06_kustomization_hydrates_cleanly_for_gke_config_sync(self) -> None:
+        proc = subprocess.run(
+            ["kustomize", "build", "--enable-helm", str(REPO_ROOT)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            msg=f"kustomize build --enable-helm failed:\n{proc.stdout}\n{proc.stderr}",
+        )
+        docs = [doc for doc in yaml.safe_load_all(proc.stdout) if isinstance(doc, dict)]
+        self.assertGreaterEqual(len(docs), 10)
+        for doc in docs:
+            self.assertIn("apiVersion", doc)
+            self.assertIn("kind", doc)
+            self.assertEqual(doc["metadata"].get("namespace"), "mcp-prod")
+
 
 if __name__ == "__main__":
     unittest.main()

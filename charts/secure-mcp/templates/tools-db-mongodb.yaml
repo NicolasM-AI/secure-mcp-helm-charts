@@ -15,8 +15,9 @@ apiVersion: v1
 kind: Secret
 metadata:
   name: {{ include "secure-mcp.toolsDb.mongodb.secretName" . }}
+  namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "secure-mcp.labels" . | nindent 4 }}
+    {{- include "secure-mcp.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: tools-mongodb
 type: Opaque
 data:
@@ -27,8 +28,9 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: {{ $fullname }}-init
+  namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "secure-mcp.labels" . | nindent 4 }}
+    {{- include "secure-mcp.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: tools-mongodb
 data:
   01-init-tools.js: |
@@ -58,8 +60,9 @@ apiVersion: v1
 kind: Service
 metadata:
   name: {{ $fullname }}
+  namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "secure-mcp.labels" . | nindent 4 }}
+    {{- include "secure-mcp.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: tools-mongodb
 spec:
   type: {{ $mg.service.type }}
@@ -75,8 +78,9 @@ apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: {{ $fullname }}
+  namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "secure-mcp.labels" . | nindent 4 }}
+    {{- include "secure-mcp.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: tools-mongodb
 spec:
   serviceName: {{ $fullname }}

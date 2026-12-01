@@ -17,8 +17,9 @@ apiVersion: v1
 kind: Secret
 metadata:
   name: {{ include "secure-mcp.toolsDb.redis.secretName" . }}
+  namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "secure-mcp.labels" . | nindent 4 }}
+    {{- include "secure-mcp.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: tools-redis
 type: Opaque
 data:
@@ -30,8 +31,9 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: {{ $fullname }}-seed
+  namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "secure-mcp.labels" . | nindent 4 }}
+    {{- include "secure-mcp.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: tools-redis
 data:
   tools.json: |
@@ -42,8 +44,9 @@ apiVersion: v1
 kind: Service
 metadata:
   name: {{ $fullname }}
+  namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "secure-mcp.labels" . | nindent 4 }}
+    {{- include "secure-mcp.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: tools-redis
 spec:
   type: {{ $rd.service.type }}
@@ -59,8 +62,9 @@ apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: {{ $fullname }}
+  namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "secure-mcp.labels" . | nindent 4 }}
+    {{- include "secure-mcp.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: tools-redis
 spec:
   serviceName: {{ $fullname }}

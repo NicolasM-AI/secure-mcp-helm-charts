@@ -3,6 +3,7 @@ apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
   name: {{ include "secure-mcp.fullname" . }}
+  namespace: {{ .Release.Namespace }}
   labels:
     {{- include "secure-mcp.labels" . | nindent 4 }}
 spec:

@@ -58,6 +58,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ include "secure-mcp.fullname" . }}
+  namespace: {{ .Release.Namespace }}
   labels:
     {{- include "secure-mcp.labels" . | nindent 4 }}
 spec:

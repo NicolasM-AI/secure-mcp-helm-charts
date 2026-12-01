@@ -30,15 +30,24 @@ Create chart name and version as used by the chart label.
 {{- end }}
 
 {{/*
-Common labels
+Common chart labels (without component-specific label)
 */}}
-{{- define "secure-mcp.labels" -}}
+{{- define "secure-mcp.commonLabels" -}}
 helm.sh/chart: {{ include "secure-mcp.chart" . }}
-{{ include "secure-mcp.selectorLabels" . }}
+app.kubernetes.io/name: {{ include "secure-mcp.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if .Chart.AppVersion }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- end }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}
+
+{{/*
+Common labels (for server resources)
+*/}}
+{{- define "secure-mcp.labels" -}}
+{{ include "secure-mcp.commonLabels" . }}
+app.kubernetes.io/component: server
 {{- end }}
 
 {{/*

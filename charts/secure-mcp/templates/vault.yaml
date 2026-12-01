@@ -15,8 +15,9 @@ apiVersion: v1
 kind: Secret
 metadata:
   name: {{ include "secure-mcp.vault.secretName" . }}
+  namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "secure-mcp.labels" . | nindent 4 }}
+    {{- include "secure-mcp.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: vault
 type: Opaque
 data:
@@ -28,8 +29,9 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: {{ $fullname }}-config
+  namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "secure-mcp.labels" . | nindent 4 }}
+    {{- include "secure-mcp.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: vault
 data:
   vault.hcl: |
@@ -71,8 +73,9 @@ apiVersion: v1
 kind: Service
 metadata:
   name: {{ $fullname }}
+  namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "secure-mcp.labels" . | nindent 4 }}
+    {{- include "secure-mcp.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: vault
 spec:
   type: {{ $v.service.type }}
@@ -88,8 +91,9 @@ apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: {{ $fullname }}
+  namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "secure-mcp.labels" . | nindent 4 }}
+    {{- include "secure-mcp.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: vault
 spec:
   serviceName: {{ $fullname }}

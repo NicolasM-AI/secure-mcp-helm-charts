@@ -3,6 +3,7 @@ apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
   name: {{ include "secure-mcp.fullname" . }}
+  namespace: {{ .Release.Namespace }}
   labels:
     {{- include "secure-mcp.labels" . | nindent 4 }}
 spec:
