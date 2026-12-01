@@ -115,9 +115,12 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "secure-mcp.serviceAccountName" . }}
-      {{- with $v.podSecurityContext }}
+      {{- if $v.podSecurityContext }}
       securityContext:
-        {{- toYaml . | nindent 8 }}
+        {{- toYaml $v.podSecurityContext | nindent 8 }}
+      {{- else }}
+      securityContext:
+        fsGroup: 1000
       {{- end }}
       containers:
         - name: vault
@@ -145,8 +148,8 @@ spec:
             - server
             - -dev
             {{- if $tlsOn }}
-            - -dev-listen-address=127.0.0.1:{{ add $port 1 }}
-            - -config=/vault/config/vault.hcl
+            - -dev-listen-address=127.0.0.1:{{ add $port 10 }}
+            - -config=/vault/userconfig/vault.hcl
             {{- else }}
             - -dev-listen-address=0.0.0.0:{{ $port }}
             {{- end }}
@@ -156,12 +159,18 @@ spec:
           {{- else }}
           args:
             - server
-            - -config=/vault/config/vault.hcl
+            - -config=/vault/userconfig/vault.hcl
             {{- range $v.extraArgs }}
             - {{ . | quote }}
             {{- end }}
           {{- end }}
           env:
+            - name: SKIP_CHOWN
+              value: "true"
+            {{- if ($v.disableMlock | default true) }}
+            - name: SKIP_SETCAP
+              value: "true"
+            {{- end }}
             - name: VAULT_ADDR
               value: "{{ $scheme }}://127.0.0.1:{{ $port }}"
             - name: VAULT_API_ADDR
@@ -251,7 +260,7 @@ spec:
               mountPath: /vault/data
             {{- if or (eq $mode "standalone") $tlsOn }}
             - name: config
-              mountPath: /vault/config
+              mountPath: /vault/userconfig
               readOnly: true
             {{- end }}
             {{- if $tlsOn }}

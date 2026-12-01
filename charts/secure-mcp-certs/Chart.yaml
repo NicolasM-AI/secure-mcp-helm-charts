@@ -1,0 +1,18 @@
+apiVersion: v2
+name: secure-mcp-certs
+description: >-
+  Dedicated PKI and TLS certificate Helm chart for Secure MCP. Provisions the Cluster CA
+  and component TLS Secrets either directly via Helm PKI functions (zero external operators)
+  or declaratively via cert-manager Issuers and Certificates.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - mcp
+  - tls
+  - pki
+  - cert-manager
+  - certificates
+maintainers:
+  - name: Nicolas MERIC
+    email: nicolas@harryandlisa.ai

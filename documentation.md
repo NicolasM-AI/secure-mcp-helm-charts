@@ -18,6 +18,7 @@ The `secure-mcp` chart deploys the **Secure MCP — Universal API Proxy & Tool R
    - [Mode 2: Environment Variables (`--from-env` or In-Pod Env Refs)](#mode-2-environment-variables---from-env-or-in-pod-env-refs)
    - [Mode 3: Pre-Existing Kubernetes Secrets](#mode-3-pre-existing-kubernetes-secrets)
    - [Mode 4: HashiCorp Vault (Zero Kubernetes Password Secrets)](#mode-4-hashicorp-vault-zero-kubernetes-password-secrets)
+   - [Mode 5: Deploying on GKE with Config Delivery / Config Sync](#mode-5-deploying-on-gke-with-config-delivery--config-sync)
 6. [End-to-End TLS / HTTPS & mTLS](#6-end-to-end-tls--https--mtls)
 7. [Component Configuration Guide](#7-component-configuration-guide)
    - [Secure MCP Server (`server.*`)](#71-secure-mcp-server-server)
@@ -36,20 +37,34 @@ The `secure-mcp` chart deploys the **Secure MCP — Universal API Proxy & Tool R
 ```text
 secure-mcp-helm-charts/
 ├── documentation.md                        # Full chart documentation (this file)
+├── kustomization.yaml                      # GitOps / GKE Config Sync Kustomize entrypoint
 └── charts/
+    ├── secure-mcp-certs/                   # Dedicated TLS PKI & cert-manager Helm chart
+    │   ├── Chart.yaml
+    │   ├── README.md
+    │   ├── values.yaml
+    │   ├── values.schema.json
+    │   └── templates/
+    │       ├── _helpers.tpl
+    │       ├── secrets.yaml                # Direct Kubernetes TLS Secrets (mode=secrets)
+    │       ├── cert-manager.yaml           # cert-manager Issuers & Certificates (mode=cert-manager)
+    │       └── NOTES.txt
     └── secure-mcp/
         ├── Chart.yaml                      # Chart metadata (apiVersion v2, v0.1.0)
         ├── README.md                       # Quick-start guide
         ├── values.yaml                     # Default configuration (zero clear-text secrets)
         ├── values.schema.json              # JSON Schema validation for Helm values
         ├── scripts/
-        │   └── helm-install.sh             # Zero-cleartext installer & template helper
+        │   ├── helm-install.sh             # Zero-cleartext installer & template helper
+        │   ├── generate-tls-certs.sh       # TLS certificate generator (openssl, helm, or cert-manager)
+        │   └── bootstrap-secrets.sh        # One-shot auth + TLS Secret bootstrapper for GitOps
         └── templates/
             ├── _helpers.tpl                # Naming, URL builders, credential resolvers & security guards
             ├── NOTES.txt                   # Post-install topology & connection summary (redacted URLs)
             ├── configmap.yaml              # Optional JSON configs & static tools.json
             ├── secret.yaml                 # Optional base64-encoded OAuth Secret (when using --set-file)
             ├── tls.yaml                    # Auto-generated Cluster CA & per-component TLS Secrets
+            ├── cert-manager.yaml           # Optional cert-manager Issuers & Certificates
             ├── serviceaccount.yaml         # Dedicated Kubernetes ServiceAccount
             ├── deployment.yaml             # Secure MCP server Deployment & runtime secret resolver
             ├── service.yaml                # Secure MCP server Service
@@ -387,6 +402,172 @@ When `agentInject=true`, the chart annotates each pod (`vault.hashicorp.com/agen
 
 ---
 
+### Mode 5: Deploying on GKE with Config Delivery / Config Sync
+
+This repository includes a root [`kustomization.yaml`](./kustomization.yaml) (`helmGlobals.chartHome: charts`) so **GKE Config Delivery** and **Config Sync** (`hydration-controller`) automatically inflate `charts/secure-mcp` with Helm rather than parsing raw `Chart.yaml` / template files directly (which otherwise causes `KNV2001: Object 'Kind' is missing`).
+
+#### Step 1: Configure `gcloud` Project & Cluster Credentials
+
+```bash
+gcloud config set project PROJECT_ID
+
+gcloud container clusters get-credentials CLUSTER_NAME \
+  --location=REGION \
+  --project=PROJECT_ID
+```
+
+#### Step 2: Install `cert-manager` on the GKE Cluster
+
+Install `cert-manager` (`v1.21.3`) via Helm with `global.leaderElection.namespace=cert-manager` (required on **GKE Autopilot**, where `kube-system` is protected by GKE Warden and static `cert-manager.yaml` fails leader election, leaving the webhook `caBundle` empty):
+
+```bash
+helm upgrade --install cert-manager oci://quay.io/jetstack/charts/cert-manager \
+  --version v1.21.3 \
+  --namespace cert-manager \
+  --create-namespace \
+  --set crds.enabled=true \
+  --set global.leaderElection.namespace=cert-manager
+
+kubectl wait --for=condition=Available deployment --all \
+  --namespace=cert-manager \
+  --timeout=120s
+```
+
+Verify that `cert-manager-cainjector` has injected the CA bundle into the validating webhook (output should be non-zero, e.g. `> 1000`):
+
+```bash
+kubectl get validatingwebhookconfiguration cert-manager-webhook \
+  -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | wc -c
+```
+
+#### Step 3: Create and Apply `app-secrets.yaml` in the Application Namespace
+
+Because [`kustomization.yaml`](./kustomization.yaml) enforces zero clear-text credentials in Git (`credentials.source: existingSecret`) and disables per-sync TLS regeneration (`tls.autoGenerate: false`), create `app-secrets.yaml` outside version control and apply it to your target workload namespace (`mcp-prod` by default in `kustomization.yaml`).
+
+**Option A — Generate `app-secrets.yaml` (Auth Secrets + `cert-manager` TLS Certificates) via `bootstrap-secrets.sh`:**
+
+```bash
+./charts/secure-mcp/scripts/bootstrap-secrets.sh \
+  --namespace mcp-prod \
+  --tls-method cert-manager \
+  --output app-secrets.yaml
+```
+
+**Option B — Manual `app-secrets.yaml` Manifest (Base64-Encoded `data` Only):**
+
+```yaml
+# app-secrets.yaml (chmod 0600 — never commit to Git)
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mcp-obs-secret
+type: Opaque
+data:
+  observability-cache-password: "<BASE64_ENCODED_PASSWORD>"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mcp-rl-secret
+type: Opaque
+data:
+  cache-password: "<BASE64_ENCODED_PASSWORD>"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mcp-pg-secret
+type: Opaque
+data:
+  postgres-password: "<BASE64_ENCODED_PASSWORD>"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mcp-vault-secret
+type: Opaque
+data:
+  vault-token: "<BASE64_ENCODED_VAULT_TOKEN>"
+```
+
+*(If creating `app-secrets.yaml` manually without `bootstrap-secrets.sh`, also install the `cert-manager` PKI resources so the 6 TLS Secrets are issued: `helm upgrade --install secure-mcp-certs ./charts/secure-mcp-certs -n mcp-prod --create-namespace --set mode=cert-manager`.)*
+
+Apply `app-secrets.yaml` into the workload namespace (`NAMESPACE`, default `mcp-prod`):
+
+```bash
+kubectl create namespace mcp-prod --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -f app-secrets.yaml -n mcp-prod
+```
+
+#### Step 4: Create `git-creds` in `config-management-system`
+
+When syncing from a private GitHub repository via Config Sync, create the `git-creds` Secret in the `config-management-system` namespace using your GitHub username and Personal Access Token (`GITHUB_PAT`):
+
+```bash
+kubectl create namespace config-management-system --dry-run=client -o yaml | kubectl apply -f -
+
+kubectl create secret generic git-creds \
+  --namespace=config-management-system \
+  --from-literal=username=USERNAME \
+  --from-literal=token=GITHUB_PAT
+```
+
+#### Step 5: Deploy the Package with Config Delivery
+
+Choose any of the GKE Config Delivery / Config Sync deployment workflows below:
+
+**5A. GKE Console (Config Delivery / Config Sync "Deploy package"):**
+1. In Google Cloud Console, go to **Kubernetes Engine $\rightarrow$ Config** (**Config Delivery** or **Config Sync**) and click **Deploy package**.
+2. Select your target cluster (`CLUSTER_NAME`) and choose **Git** as the source.
+3. Set the **Repository URL** (e.g., `https://github.com/<ORG>/secure-mcp-helm-charts.git`), **Branch** (`master`), and **Directory** (`/` — where [`kustomization.yaml`](./kustomization.yaml) resides).
+4. Set **Authentication** to **Token** and select the `git-creds` Secret in `config-management-system`.
+
+**5B. Config Delivery CLI (`FleetPackage`):**
+1. Define `fleet-package.yaml` referencing your Cloud Build / Developer Connect repository connection:
+   ```yaml
+   resourceBundleSelector:
+     cloudBuildRepository:
+       name: projects/PROJECT_ID/locations/REGION/connections/CONNECTION_NAME/repositories/REPO_NAME
+       tag: v0.1.0
+     serviceAccount: projects/PROJECT_ID/serviceAccounts/CD_SA_NAME@PROJECT_ID.iam.gserviceaccount.com
+   target:
+     fleet:
+       project: projects/PROJECT_ID
+   ```
+2. Create the Fleet Package rollout:
+   ```bash
+   gcloud container fleet packages create secure-mcp \
+     --source=fleet-package.yaml \
+     --location=REGION \
+     --project=PROJECT_ID \
+     --quiet
+   ```
+
+**5C. Declarative `RootSync` Manifest (`git-creds` Token Auth):**
+```yaml
+# root-sync.yaml
+apiVersion: configsync.gke.io/v1beta1
+kind: RootSync
+metadata:
+  name: secure-mcp-sync
+  namespace: config-management-system
+spec:
+  sourceFormat: unstructured
+  sourceType: git
+  git:
+    repo: https://github.com/<ORG>/secure-mcp-helm-charts.git
+    branch: master
+    dir: "."
+    auth: token
+    secretRef:
+      name: git-creds
+```
+```bash
+kubectl apply -f root-sync.yaml
+```
+
+---
+
 ## 6. End-to-End TLS / HTTPS & mTLS
 
 When `tls.enabled=true` *(default)*, all traffic across the release is encrypted:
@@ -406,7 +587,7 @@ When `tls.enabled=true` *(default)*, all traffic across the release is encrypted
 
 - **Auto-Generated Cluster CA (`tls.autoGenerate=true`, default)**: `templates/tls.yaml` generates an ephemeral Cluster CA (`<fullname>-ca-tls`, valid `3650` days) and signed X.509 leaf certificates (`365` days) with DNS SANs (`<svc>`, `<svc>.<ns>`, `<svc>.<ns>.svc`, `<svc>.<ns>.svc.cluster.local`, `localhost`, plus `ingress.hosts` for the server) and IP SAN `127.0.0.1`.
   > **Production Note**: Because Helm's `genCA` / `genSignedCert` functions generate new keys on every `helm upgrade`, production deployments that perform frequent Helm upgrades should supply persistent certificates (e.g., managed by **cert-manager**) via `tls.*ExistingSecret` and set `tls.autoGenerate=false`.
-- **Bring-Your-Own TLS Secrets**:
+- **Bring-Your-Own TLS Secrets / GitOps Bootstrap (`tls.autoGenerate=false`)**:
   Provide pre-existing Secrets containing `tls.crt`, `tls.key`, and `ca.crt`:
   - `tls.caExistingSecret` (must contain `ca.crt`)
   - `tls.serverExistingSecret`
@@ -414,6 +595,19 @@ When `tls.enabled=true` *(default)*, all traffic across the release is encrypted
   - `tls.observabilityCacheExistingSecret`
   - `tls.toolsDatabaseExistingSecret` *(Note: when `toolsDatabase.type="mongodb"`, this Secret must also contain `combined.pem` concatenating `tls.crt` and `tls.key`)*
   - `tls.vaultExistingSecret`
+
+  You can provision all persistent TLS (and zero-cleartext credential) Secrets using the bundled scripts or the standalone `charts/secure-mcp-certs` chart:
+  ```bash
+  # 1. Provision both auth Secrets and TLS Secrets for GitOps / Config Sync (`mcp-prod`)
+  ./charts/secure-mcp/scripts/bootstrap-secrets.sh --namespace mcp-prod
+
+  # 2. Provision only the 6 TLS Secrets (via openssl, helm, or cert-manager)
+  ./charts/secure-mcp/scripts/generate-tls-certs.sh --namespace mcp-prod --method openssl
+
+  # 3. Or install the standalone `secure-mcp-certs` Helm chart (`mode=secrets` or `mode=cert-manager`)
+  helm upgrade --install secure-mcp-certs ./charts/secure-mcp-certs --namespace mcp-prod --create-namespace
+  ```
+- **Native `cert-manager` Integration (`tls.certManager.enabled=true`)**: When `tls.autoGenerate=false` and `cert-manager` is installed on the cluster, setting `tls.certManager.enabled=true` renders `cert-manager.io/v1` `Issuer` and `Certificate` resources directly.
 - **Mutual TLS (`tls.clientAuth=true`)**: Sets `TLS_CLIENT_AUTH="true"` on the `secure-mcp` server listener so clients must present a certificate signed by `ca.crt`.
 
 ---
@@ -725,4 +919,7 @@ kubectl --namespace mcp-prod delete pvc -l app.kubernetes.io/instance=secure-mcp
 | `Invalid environment variable name '...'` / JSON Schema validation failure | A clear-text password (containing special characters) was passed into `credentials.env.*` or `*Env`. | `credentials.env.*` expects an identifier like `MCP_POSTGRES_PASSWORD`, while the secret value itself is injected via `extraEnvFrom` or `existingSecret`. |
 | `Timed out waiting for <service> at <host>:<port>` in `wait-for-dependencies` | Backing StatefulSet pod is pending (e.g., unbound PVC, image pull error, or missing Secret). | Run `kubectl -n <ns> get pods,pvc,events` to inspect why the backing StatefulSet pod has not started. |
 | Vault returns `503` / sealed in `standalone` mode | `vault.mode="standalone"` starts uninitialized and sealed on first boot. | Initialize and unseal Vault (`vault operator init` + `vault operator unseal`), or use `vault.mode="dev"` for ephemeral non-production testing. |
-| TLS handshake errors after `helm upgrade` | `tls.autoGenerate=true` rotates `genCA` / `genSignedCert` Secrets on upgrade while StatefulSet pods still hold previous certs in memory. | Restart StatefulSet pods (`kubectl rollout restart statefulset -l app.kubernetes.io/instance=secure-mcp`) or configure persistent `cert-manager` Secrets via `tls.*ExistingSecret` with `tls.autoGenerate=false`. |
+| `secure-mcp-vault-0` `CrashLoopBackOff` (`chown: /vault/config: Read-only file system` / `listen tcp4 0.0.0.0:8200: bind: address already in use`) | Mounting a read-only ConfigMap directly onto `/vault/config` causes `hashicorp/vault`'s `docker-entrypoint.sh` to attempt `chown` on the read-only mount and auto-load `-config=/vault/config` alongside `-config=.../vault.hcl` (registering duplicate `:8200` listeners). | Fixed in `templates/vault.yaml` by mounting `vault.hcl` at `/vault/userconfig` with `SKIP_CHOWN=true` and `SKIP_SETCAP=true`; pull/sync the latest chart revision so Config Sync updates `secure-mcp-vault`. |
+| `TLS handshake errors after helm upgrade` | `tls.autoGenerate=true` rotates `genCA` / `genSignedCert` Secrets on upgrade while StatefulSet pods still hold previous certs in memory. | Restart StatefulSet pods (`kubectl rollout restart statefulset -l app.kubernetes.io/instance=secure-mcp`) or configure persistent `cert-manager` Secrets via `tls.*ExistingSecret` with `tls.autoGenerate=false`. |
+| `failed calling webhook "webhook.cert-manager.io": ... x509: certificate signed by unknown authority` | Static `cert-manager.yaml` sets `--leader-election-namespace=kube-system`, which GKE Autopilot Warden blocks (`managed-namespaces-limitation`), preventing `cert-manager-cainjector` from populating the webhook `caBundle`. | Delete static `cert-manager.yaml` and install `cert-manager` via Helm with `--set crds.enabled=true --set global.leaderElection.namespace=cert-manager` (see [Mode 5, Step 2](#step-2-install-cert-manager-on-the-gke-cluster)). |
+| `KNV2001: Object 'Kind' is missing in ... Chart.yaml` | GKE Config Sync / Config Delivery scanned `charts/secure-mcp/Chart.yaml` directly without running Kustomize/Helm hydration. | Point Config Sync `spec.git.dir` to `/` (where root [`kustomization.yaml`](./kustomization.yaml) triggers `hydration-controller`), never directly to `charts/secure-mcp`. |

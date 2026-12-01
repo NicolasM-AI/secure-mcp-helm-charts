@@ -108,6 +108,51 @@ helm install secure-mcp ./charts/secure-mcp \
 
 ---
 
+## Deploying on GKE with Config Delivery / Config Sync (`tls.autoGenerate=false`)
+
+1. **Configure `gcloud` & fetch GKE cluster credentials:**
+   ```bash
+   gcloud config set project PROJECT_ID
+   gcloud container clusters get-credentials CLUSTER_NAME --location=REGION --project=PROJECT_ID
+   ```
+2. **Install `cert-manager` (`v1.21.3`, GKE Autopilot & Standard compatible):**
+   ```bash
+   helm upgrade --install cert-manager oci://quay.io/jetstack/charts/cert-manager \
+     --version v1.21.3 \
+     --namespace cert-manager \
+     --create-namespace \
+     --set crds.enabled=true \
+     --set global.leaderElection.namespace=cert-manager
+   kubectl wait --for=condition=Available deployment --all -n cert-manager --timeout=120s
+   ```
+3. **Create and apply `app-secrets.yaml` in the target workload namespace (`mcp-prod`):**
+   ```bash
+   # Generates base64 credential Secrets + cert-manager Issuers/Certificates (chmod 0600, gitignored)
+   ./charts/secure-mcp/scripts/bootstrap-secrets.sh \
+     --namespace mcp-prod \
+     --tls-method cert-manager \
+     --output app-secrets.yaml
+
+   kubectl create namespace mcp-prod --dry-run=client -o yaml | kubectl apply -f -
+   kubectl apply -f app-secrets.yaml -n mcp-prod
+   ```
+4. **Create `git-creds` in `config-management-system` (for private Git access):**
+   ```bash
+   kubectl create namespace config-management-system --dry-run=client -o yaml | kubectl apply -f -
+   kubectl create secret generic git-creds \
+     --namespace=config-management-system \
+     --from-literal=username=USERNAME \
+     --from-literal=token=GITHUB_PAT
+   ```
+5. **Deploy the package with Config Delivery** (pointing to repository root `/` where [`kustomization.yaml`](../../kustomization.yaml) hydrates the chart):
+   - Via **GKE Console** (**Kubernetes Engine $\rightarrow$ Config $\rightarrow$ Deploy package**, auth `Token` $\rightarrow$ `git-creds`), or
+   - Via **Config Delivery CLI**: `gcloud container fleet packages create secure-mcp --source=fleet-package.yaml --location=REGION --project=PROJECT_ID --quiet`, or
+   - Via **`RootSync`** (`configsync.gke.io/v1beta1`) in `config-management-system` referencing `secretRef.name: git-creds`.
+
+   *(See [Mode 5 in `documentation.md`](../../documentation.md#mode-5-deploying-on-gke-with-config-delivery--config-sync) for full manifests and alternatives using `generate-tls-certs.sh` or `charts/secure-mcp-certs`.)*
+
+---
+
 ## Packaging & Linting
 
 ```bash

@@ -1,0 +1,18 @@
+Secure MCP TLS PKI provisioned in namespace `{{ .Release.Namespace }}` (mode: `{{ .Values.mode }}`):
+
+  - Cluster CA Secret:         {{ include "secure-mcp-certs.caSecretName" . }}
+{{- if .Values.components.server.enabled }}
+  - Server TLS Secret:         {{ include "secure-mcp-certs.serverSecretName" . }}
+{{- end }}
+{{- if .Values.components.rateLimitCache.enabled }}
+  - Rate-Limit Cache Secret:   {{ include "secure-mcp-certs.rateLimitCacheSecretName" . }}
+{{- end }}
+{{- if .Values.components.observabilityCache.enabled }}
+  - Observability Cache Secret:{{ include "secure-mcp-certs.observabilityCacheSecretName" . }}
+{{- end }}
+{{- if .Values.components.toolsDatabase.enabled }}
+  - Tools Database Secret:     {{ include "secure-mcp-certs.toolsDbSecretName" . }} ({{ include "secure-mcp-certs.toolsDbServiceName" . }})
+{{- end }}
+{{- if .Values.components.vault.enabled }}
+  - HashiCorp Vault Secret:    {{ include "secure-mcp-certs.vaultSecretName" . }}
+{{- end }}

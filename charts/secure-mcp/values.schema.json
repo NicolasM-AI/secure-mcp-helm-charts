@@ -94,6 +94,14 @@
         },
         "clientAuth": {
           "type": "boolean"
+        },
+        "certManager": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
         }
       }
     },

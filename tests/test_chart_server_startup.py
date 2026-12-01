@@ -467,6 +467,133 @@ class TestSeparatedHelmChartAndServerStartup(unittest.TestCase):
             self.assertIn("kind", doc)
             self.assertEqual(doc["metadata"].get("namespace"), "mcp-prod")
 
+    def test_07_tls_certs_chart_and_bootstrap_scripts_verify_x509_sans(self) -> None:
+        certs_chart = REPO_ROOT / "charts" / "secure-mcp-certs"
+        gen_script = CHART_DIR / "scripts" / "generate-tls-certs.sh"
+        boot_script = CHART_DIR / "scripts" / "bootstrap-secrets.sh"
+
+        expected_tls_secrets = {
+            "secure-mcp-ca-tls",
+            "secure-mcp-server-tls",
+            "secure-mcp-rate-limit-cache-tls",
+            "secure-mcp-observability-cache-tls",
+            "secure-mcp-tools-db-tls",
+            "secure-mcp-vault-tls",
+        }
+
+        # 1. Standalone `charts/secure-mcp-certs` in `secrets` and `cert-manager` modes
+        sec_res = subprocess.run(
+            ["helm", "template", "secure-mcp-certs", str(certs_chart), "--namespace", "mcp-prod"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        sec_docs = [d for d in yaml.safe_load_all(sec_res.stdout) if isinstance(d, dict)]
+        self.assertEqual({d["metadata"]["name"] for d in sec_docs}, expected_tls_secrets)
+        db_sec = [d for d in sec_docs if d["metadata"]["name"] == "secure-mcp-tools-db-tls"][0]
+        self.assertIn("combined.pem", db_sec["data"])
+
+        cm_res = subprocess.run(
+            [
+                "helm",
+                "template",
+                "secure-mcp-certs",
+                str(certs_chart),
+                "--namespace",
+                "mcp-prod",
+                "--set",
+                "mode=cert-manager",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        cm_docs = [d for d in yaml.safe_load_all(cm_res.stdout) if isinstance(d, dict)]
+        cm_kinds = {(d["kind"], d["metadata"]["name"]) for d in cm_docs}
+        self.assertIn(("Issuer", "secure-mcp-ca-issuer"), cm_kinds)
+        self.assertIn(("Certificate", "secure-mcp-server-tls"), cm_kinds)
+
+        # 2. Integrated `tls.certManager.enabled=true` in `charts/secure-mcp`
+        inline_cm_docs = _render_manifests(
+            ["tls.autoGenerate=false", "tls.certManager.enabled=true"]
+        )
+        inline_cm_kinds = {(d["kind"], d["metadata"]["name"]) for d in inline_cm_docs}
+        self.assertIn(("Issuer", "secure-mcp-ca-issuer"), inline_cm_kinds)
+        self.assertIn(("Certificate", "secure-mcp-vault-tls"), inline_cm_kinds)
+
+        # 3. `generate-tls-certs.sh --method openssl --dry-run` cryptographic & SAN verification
+        openssl_res = subprocess.run(
+            [str(gen_script), "--method", "openssl", "--namespace", "mcp-prod", "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        openssl_docs = [d for d in yaml.safe_load_all(openssl_res.stdout) if isinstance(d, dict)]
+        by_name = {d["metadata"]["name"]: d for d in openssl_docs}
+        self.assertEqual(set(by_name.keys()), expected_tls_secrets)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ca_path = Path(tmp) / "ca.crt"
+            srv_path = Path(tmp) / "srv.crt"
+            ca_path.write_bytes(base64.b64decode(by_name["secure-mcp-ca-tls"]["data"]["ca.crt"]))
+            srv_path.write_bytes(
+                base64.b64decode(by_name["secure-mcp-server-tls"]["data"]["tls.crt"])
+            )
+            verify = subprocess.run(
+                ["openssl", "verify", "-CAfile", str(ca_path), str(srv_path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(verify.returncode, 0, msg=verify.stderr)
+            x509_txt = subprocess.run(
+                ["openssl", "x509", "-in", str(srv_path), "-noout", "-text"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertIn("DNS:secure-mcp.mcp-prod.svc.cluster.local", x509_txt)
+            self.assertIn("IP Address:127.0.0.1", x509_txt)
+
+        # 4. `bootstrap-secrets.sh --dry-run --with-oauth` emits all auth + TLS Secrets
+        boot_res = subprocess.run(
+            [str(boot_script), "--namespace", "mcp-prod", "--with-oauth", "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        boot_docs = [d for d in yaml.safe_load_all(boot_res.stdout) if isinstance(d, dict)]
+        boot_names = {d["metadata"]["name"] for d in boot_docs}
+        self.assertTrue(expected_tls_secrets.issubset(boot_names))
+        self.assertTrue(
+            {
+                "mcp-obs-secret",
+                "mcp-rl-secret",
+                "mcp-pg-secret",
+                "mcp-vault-secret",
+                "mcp-oauth-secret",
+            }.issubset(boot_names)
+        )
+
+    def test_08_vault_statefulset_avoids_duplicate_config_and_readonly_chown(self) -> None:
+        for mode in ("standalone", "dev"):
+            docs = _render_manifests([f"vault.mode={mode}"])
+            kn = _by_kind_name(docs)
+            sts = kn[("StatefulSet", "secure-mcp-vault")]
+            pod_spec = sts["spec"]["template"]["spec"]
+            self.assertEqual(pod_spec.get("securityContext", {}).get("fsGroup"), 1000)
+
+            vault_ctr = pod_spec["containers"][0]
+            mounts = {m["name"]: m["mountPath"] for m in vault_ctr["volumeMounts"]}
+            # Must NEVER mount ConfigMap onto /vault/config (docker-entrypoint.sh both chowns it
+            # and auto-passes -config=/vault/config, causing duplicate listener port 8200 crash)
+            self.assertEqual(mounts["config"], "/vault/userconfig")
+            self.assertIn("-config=/vault/userconfig/vault.hcl", vault_ctr["args"])
+            self.assertNotIn("-config=/vault/config/vault.hcl", vault_ctr["args"])
+
+            venv = _env_dict(vault_ctr)
+            self.assertEqual(venv.get("SKIP_CHOWN"), "true")
+            self.assertEqual(venv.get("SKIP_SETCAP"), "true")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,8 +11,8 @@ helmCharts:
     releaseName: secure-mcp
     namespace: mcp-prod
     valuesInline:
-      # Zero-cleartext credential references (pre-create these Secrets in `mcp-prod`
-      # or switch `credentials.source` to `vault`).
+      # Zero-cleartext credential references (pre-create these Secrets in `mcp-prod` via
+      # `./charts/secure-mcp/scripts/bootstrap-secrets.sh`, or switch `credentials.source` to `vault`).
       credentials:
         source: existingSecret
       observabilityCache:
@@ -40,7 +40,9 @@ helmCharts:
       #     clientSecretKey: client-secret
 
       # Disable offline Helm TLS regeneration so Config Sync hydration stays deterministic;
-      # supply persistent TLS Secrets (e.g., via cert-manager or one-time bootstrap).
+      # supply persistent TLS Secrets via `./charts/secure-mcp/scripts/generate-tls-certs.sh`,
+      # `helm upgrade --install secure-mcp-certs ./charts/secure-mcp-certs -n mcp-prod`,
+      # or set `tls.certManager.enabled: true` when cert-manager is installed.
       tls:
         autoGenerate: false
         caExistingSecret: secure-mcp-ca-tls

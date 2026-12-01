@@ -1,0 +1,62 @@
+# Default values for secure-mcp-certs.
+# Provisions persistent TLS Secrets (or cert-manager Issuers/Certificates) consumed by
+# `charts/secure-mcp` when `tls.autoGenerate=false`.
+
+# Prefix matching the `secure-mcp` release fullname (e.g. "secure-mcp")
+targetFullname: "secure-mcp"
+
+# Provisioning mode:
+# - "secrets": Generates Kubernetes TLS Secrets directly via Helm PKI functions (no cert-manager required;
+#              preserves existing cluster Secrets across `helm upgrade` via `lookup`)
+# - "cert-manager": Renders cert-manager.io/v1 Issuers and Certificates for automated rotation
+mode: "secrets"
+
+# Annotates generated Secrets with `"helm.sh/resource-policy": keep` so uninstalling this release
+# does not break active pods mounting the TLS Secrets.
+keepSecretsOnUninstall: true
+
+caValidityDays: 3650
+certValidityDays: 365
+
+certManager:
+  caDuration: "87600h"
+  caRenewBefore: "720h"
+  certDuration: "8760h"
+  certRenewBefore: "720h"
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  # Optional pre-existing cert-manager Issuer / ClusterIssuer (skips creating self-signed CA when name != "")
+  existingIssuer:
+    name: ""
+    kind: "Issuer"
+    group: "cert-manager.io"
+
+# Optional explicit Secret name overrides (defaults match kustomization.yaml & charts/secure-mcp)
+secrets:
+  ca: ""
+  server: ""
+  rateLimitCache: ""
+  observabilityCache: ""
+  toolsDatabase: ""
+  vault: ""
+
+components:
+  server:
+    enabled: true
+    extraDnsNames:
+      - secure-mcp.local
+  rateLimitCache:
+    enabled: true
+    extraDnsNames: []
+  observabilityCache:
+    enabled: true
+    extraDnsNames: []
+  toolsDatabase:
+    enabled: true
+    # Database backend type matching `toolsDatabase.type` in `secure-mcp`: "postgres", "mongodb", or "redis"
+    type: "postgres"
+    extraDnsNames: []
+  vault:
+    enabled: true
+    extraDnsNames: []

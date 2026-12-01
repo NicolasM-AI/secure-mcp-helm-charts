@@ -1,0 +1,268 @@
+{{- $cm := default (dict) .Values.tls.certManager -}}
+{{- if and .Values.tls.enabled $cm.enabled (not .Values.tls.autoGenerate) }}
+{{- $ns := .Release.Namespace -}}
+{{- $fullname := include "secure-mcp.fullname" . -}}
+{{- $dbType := include "secure-mcp.toolsDb.type" . -}}
+{{- $deployObsCache := include "secure-mcp.observabilityCache.shouldDeploy" . -}}
+{{- $existingIssuer := default (dict) $cm.existingIssuer -}}
+{{- $issuerName := printf "%s-ca-issuer" $fullname | trunc 63 | trimSuffix "-" -}}
+{{- $issuerKind := "Issuer" -}}
+{{- $issuerGroup := "cert-manager.io" -}}
+{{- $caDuration := default "87600h" $cm.caDuration -}}
+{{- $caRenewBefore := default "720h" $cm.caRenewBefore -}}
+{{- $certDuration := default "8760h" $cm.certDuration -}}
+{{- $certRenewBefore := default "720h" $cm.certRenewBefore -}}
+{{- $pk := default (dict) $cm.privateKey -}}
+{{- $pkAlg := default "ECDSA" $pk.algorithm -}}
+{{- $pkSize := int (default 256 $pk.size) -}}
+{{- if $existingIssuer.name -}}
+{{- $issuerName = $existingIssuer.name -}}
+{{- $issuerKind = default "Issuer" $existingIssuer.kind -}}
+{{- $issuerGroup = default "cert-manager.io" $existingIssuer.group -}}
+{{- else }}
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ printf "%s-selfsigned-bootstrap" $fullname | trunc 63 | trimSuffix "-" }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "secure-mcp.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: tls-ca
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ printf "%s-ca" $fullname | trunc 63 | trimSuffix "-" }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "secure-mcp.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: tls-ca
+spec:
+  isCA: true
+  commonName: {{ printf "%s-cluster-ca" $fullname }}
+  secretName: {{ include "secure-mcp.tls.caSecretName" . }}
+  duration: {{ $caDuration | quote }}
+  renewBefore: {{ $caRenewBefore | quote }}
+  privateKey:
+    algorithm: {{ $pkAlg }}
+    size: {{ $pkSize }}
+  issuerRef:
+    name: {{ printf "%s-selfsigned-bootstrap" $fullname | trunc 63 | trimSuffix "-" }}
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $issuerName }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "secure-mcp.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: tls-ca
+spec:
+  ca:
+    secretName: {{ include "secure-mcp.tls.caSecretName" . }}
+{{- end }}
+
+{{- $srvSecName := include "secure-mcp.tls.serverSecretName" . -}}
+{{- $srvAlt := list $fullname (printf "%s.%s" $fullname $ns) (printf "%s.%s.svc" $fullname $ns) (printf "%s.%s.svc.cluster.local" $fullname $ns) "localhost" -}}
+{{- range .Values.ingress.hosts }}
+{{- if and .host (not (has .host $srvAlt)) }}
+{{- $srvAlt = append $srvAlt .host -}}
+{{- end }}
+{{- end }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $srvSecName }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "secure-mcp.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  secretName: {{ $srvSecName }}
+  commonName: {{ $fullname }}
+  duration: {{ $certDuration | quote }}
+  renewBefore: {{ $certRenewBefore | quote }}
+  privateKey:
+    algorithm: {{ $pkAlg }}
+    size: {{ $pkSize }}
+  usages:
+    - server auth
+    - client auth
+    - digital signature
+    - key encipherment
+  dnsNames:
+    {{- range $srvAlt }}
+    - {{ . | quote }}
+    {{- end }}
+  ipAddresses:
+    - "127.0.0.1"
+  issuerRef:
+    name: {{ $issuerName }}
+    kind: {{ $issuerKind }}
+    group: {{ $issuerGroup }}
+
+{{- if .Values.rateLimitCache.enabled }}
+{{- $rlSecName := include "secure-mcp.tls.rateLimitCacheSecretName" . -}}
+{{- $rlSvc := include "secure-mcp.rateLimitCache.fullname" . -}}
+{{- $rlAlt := list $rlSvc (printf "%s.%s" $rlSvc $ns) (printf "%s.%s.svc" $rlSvc $ns) (printf "%s.%s.svc.cluster.local" $rlSvc $ns) "localhost" }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $rlSecName }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "secure-mcp.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: rate-limit-cache
+spec:
+  secretName: {{ $rlSecName }}
+  commonName: {{ $rlSvc }}
+  duration: {{ $certDuration | quote }}
+  renewBefore: {{ $certRenewBefore | quote }}
+  privateKey:
+    algorithm: {{ $pkAlg }}
+    size: {{ $pkSize }}
+  usages:
+    - server auth
+    - client auth
+    - digital signature
+    - key encipherment
+  dnsNames:
+    {{- range $rlAlt }}
+    - {{ . | quote }}
+    {{- end }}
+  ipAddresses:
+    - "127.0.0.1"
+  issuerRef:
+    name: {{ $issuerName }}
+    kind: {{ $issuerKind }}
+    group: {{ $issuerGroup }}
+{{- end }}
+
+{{- if $deployObsCache }}
+{{- $obsSecName := include "secure-mcp.tls.observabilityCacheSecretName" . -}}
+{{- $obsSvc := include "secure-mcp.observabilityCache.fullname" . -}}
+{{- $obsAlt := list $obsSvc (printf "%s.%s" $obsSvc $ns) (printf "%s.%s.svc" $obsSvc $ns) (printf "%s.%s.svc.cluster.local" $obsSvc $ns) "localhost" }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $obsSecName }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "secure-mcp.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: observability-cache
+spec:
+  secretName: {{ $obsSecName }}
+  commonName: {{ $obsSvc }}
+  duration: {{ $certDuration | quote }}
+  renewBefore: {{ $certRenewBefore | quote }}
+  privateKey:
+    algorithm: {{ $pkAlg }}
+    size: {{ $pkSize }}
+  usages:
+    - server auth
+    - client auth
+    - digital signature
+    - key encipherment
+  dnsNames:
+    {{- range $obsAlt }}
+    - {{ . | quote }}
+    {{- end }}
+  ipAddresses:
+    - "127.0.0.1"
+  issuerRef:
+    name: {{ $issuerName }}
+    kind: {{ $issuerKind }}
+    group: {{ $issuerGroup }}
+{{- end }}
+
+{{- if and .Values.toolsDatabase.deploy (has $dbType (list "postgres" "mongodb" "redis")) }}
+{{- $dbSecName := include "secure-mcp.tls.toolsDbSecretName" . -}}
+{{- $dbSvc := "" -}}
+{{- if eq $dbType "postgres" -}}
+{{- $dbSvc = include "secure-mcp.toolsDb.postgres.fullname" . -}}
+{{- else if eq $dbType "mongodb" -}}
+{{- $dbSvc = include "secure-mcp.toolsDb.mongodb.fullname" . -}}
+{{- else -}}
+{{- $dbSvc = include "secure-mcp.toolsDb.redis.fullname" . -}}
+{{- end -}}
+{{- $dbAlt := list $dbSvc (printf "%s.%s" $dbSvc $ns) (printf "%s.%s.svc" $dbSvc $ns) (printf "%s.%s.svc.cluster.local" $dbSvc $ns) "localhost" }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $dbSecName }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "secure-mcp.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: tools-db-tls
+spec:
+  secretName: {{ $dbSecName }}
+  commonName: {{ $dbSvc }}
+  duration: {{ $certDuration | quote }}
+  renewBefore: {{ $certRenewBefore | quote }}
+  privateKey:
+    algorithm: {{ $pkAlg }}
+    size: {{ $pkSize }}
+  usages:
+    - server auth
+    - client auth
+    - digital signature
+    - key encipherment
+  dnsNames:
+    {{- range $dbAlt }}
+    - {{ . | quote }}
+    {{- end }}
+  ipAddresses:
+    - "127.0.0.1"
+  issuerRef:
+    name: {{ $issuerName }}
+    kind: {{ $issuerKind }}
+    group: {{ $issuerGroup }}
+{{- end }}
+
+{{- if .Values.vault.enabled }}
+{{- $vaultSecName := include "secure-mcp.tls.vaultSecretName" . -}}
+{{- $vaultSvc := include "secure-mcp.vault.fullname" . -}}
+{{- $vaultAlt := list $vaultSvc (printf "%s.%s" $vaultSvc $ns) (printf "%s.%s.svc" $vaultSvc $ns) (printf "%s.%s.svc.cluster.local" $vaultSvc $ns) "localhost" }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $vaultSecName }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "secure-mcp.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: vault
+spec:
+  secretName: {{ $vaultSecName }}
+  commonName: {{ $vaultSvc }}
+  duration: {{ $certDuration | quote }}
+  renewBefore: {{ $certRenewBefore | quote }}
+  privateKey:
+    algorithm: {{ $pkAlg }}
+    size: {{ $pkSize }}
+  usages:
+    - server auth
+    - client auth
+    - digital signature
+    - key encipherment
+  dnsNames:
+    {{- range $vaultAlt }}
+    - {{ . | quote }}
+    {{- end }}
+  ipAddresses:
+    - "127.0.0.1"
+  issuerRef:
+    name: {{ $issuerName }}
+    kind: {{ $issuerKind }}
+    group: {{ $issuerGroup }}
+{{- end }}
+{{- end }}
