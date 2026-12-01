@@ -146,6 +146,9 @@
           "minimum": 1,
           "maximum": 65535
         },
+        "schemaControl": {
+          "type": "boolean"
+        },
         "oauth": {
           "type": "object",
           "properties": {
@@ -185,6 +188,7 @@
             "mongodb",
             "mongo",
             "redis",
+            "firestore",
             "json",
             "memory"
           ]
@@ -240,6 +244,13 @@
               }
             }
           }
+        },
+        "firestore": {
+          "type": "object",
+          "properties": {
+            "projectId": { "type": "string" },
+            "collection": { "type": "string" }
+          }
         }
       }
     },
@@ -264,7 +275,8 @@
     "secretManager": {
       "type": "object",
       "properties": {
-        "keyEnvVar": { "$ref": "#/definitions/envVarName" }
+        "keyEnvVar": { "$ref": "#/definitions/envVarName" },
+        "gcpCredentialsFile": { "type": "string" }
       }
     }
   }

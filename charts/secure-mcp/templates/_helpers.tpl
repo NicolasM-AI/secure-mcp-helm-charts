@@ -552,6 +552,10 @@ clear-text URL passwords, invalid env var names, or missing required component c
 {{- if or (not (empty (index $srvCfg "client_secret"))) (not (empty (index (default (dict) (index $srvCfg "oauth")) "client_secret"))) (not (empty (index (default (dict) (index $srvCfg "auth")) "client_secret"))) -}}
 {{- fail "Clear-text 'client_secret' inside 'server.serverConfig' ConfigMap is forbidden. Pass OAuth secrets via secure file, env var, existingSecret, or Vault." -}}
 {{- end -}}
+{{- $aoCfg := default (dict) .Values.server.agentOnboardingConfig -}}
+{{- if not (empty (index $aoCfg "admin_api_key")) -}}
+{{- fail "Clear-text 'admin_api_key' inside 'server.agentOnboardingConfig' ConfigMap is forbidden. Reference an environment variable via 'admin_api_key_env' or 'AGENT_ADMIN_API_KEY' instead." -}}
+{{- end -}}
 {{- include "secure-mcp.assertNoCleartextUrlPassword" (dict "url" .Values.observabilityCache.externalUrl "label" "observabilityCache.externalUrl") -}}
 {{- include "secure-mcp.assertNoCleartextUrlPassword" (dict "url" .Values.rateLimitCache.externalUrl "label" "rateLimitCache.externalUrl") -}}
 {{- include "secure-mcp.assertNoCleartextUrlPassword" (dict "url" .Values.toolsDatabase.postgres.externalDsn "label" "toolsDatabase.postgres.externalDsn") -}}
@@ -840,7 +844,7 @@ app.kubernetes.io/component: rate-limit-cache
 {{- $host := include "secure-mcp.rateLimitCache.fullname" . -}}
 {{- $port := int .Values.rateLimitCache.service.port -}}
 {{- $db := int .Values.rateLimitCache.database -}}
-{{- $tlsQuery := ternary "?ssl_ca_certs=/etc/secure-mcp/tls/ca.crt&ssl_cert_reqs=required" "" $tlsOn -}}
+{{- $tlsQuery := ternary "?ssl_ca_certs=/etc/secure-mcp-tls/ca.crt&ssl_cert_reqs=required" "" $tlsOn -}}
 {{- if .Values.rateLimitCache.auth.enabled -}}
 {{- $cred := fromJson (include "secure-mcp.cred.rateLimitCache" .) -}}
 {{- printf "%s://:$(%s)@%s:%d/%d%s" $scheme $cred.envVar $host $port $db $tlsQuery -}}
@@ -924,7 +928,7 @@ app.kubernetes.io/component: observability-cache
 {{- $host := include "secure-mcp.observabilityCache.fullname" . -}}
 {{- $port := int .Values.observabilityCache.service.port -}}
 {{- $db := int .Values.observabilityCache.database -}}
-{{- $tlsQuery := ternary "?ssl_ca_certs=/etc/secure-mcp/tls/ca.crt&ssl_cert_reqs=required" "" $tlsOn -}}
+{{- $tlsQuery := ternary "?ssl_ca_certs=/etc/secure-mcp-tls/ca.crt&ssl_cert_reqs=required" "" $tlsOn -}}
 {{- if .Values.observabilityCache.auth.enabled -}}
 {{- $cred := fromJson (include "secure-mcp.cred.observabilityCache" .) -}}
 {{- printf "%s://:$(%s)@%s:%d/%d%s" $scheme $cred.envVar $host $port $db $tlsQuery -}}
@@ -947,12 +951,14 @@ postgres
 mongodb
 {{- else if eq $raw "redis" -}}
 redis
+{{- else if eq $raw "firestore" -}}
+firestore
 {{- else if eq $raw "json" -}}
 json
 {{- else if eq $raw "memory" -}}
 memory
 {{- else -}}
-{{- fail (printf "Invalid toolsDatabase.type '%s': expected 'postgres' ('postgre'), 'mongodb', 'redis', 'json', or 'memory'" .Values.toolsDatabase.type) -}}
+{{- fail (printf "Invalid toolsDatabase.type '%s': expected 'postgres' ('postgre'), 'mongodb', 'redis', 'firestore', 'json', or 'memory'" .Values.toolsDatabase.type) -}}
 {{- end -}}
 {{- end }}
 
@@ -984,7 +990,7 @@ app.kubernetes.io/component: tools-postgres
 {{- $port := int .Values.toolsDatabase.postgres.service.port -}}
 {{- $user := .Values.toolsDatabase.postgres.auth.username -}}
 {{- $db := .Values.toolsDatabase.postgres.auth.database -}}
-{{- $tlsQuery := ternary "?sslmode=verify-full&sslrootcert=/etc/secure-mcp/tls/ca.crt" "" .Values.tls.enabled -}}
+{{- $tlsQuery := ternary "?sslmode=verify-full&sslrootcert=/etc/secure-mcp-tls/ca.crt" "" .Values.tls.enabled -}}
 {{- $cred := fromJson (include "secure-mcp.cred.postgres" .) -}}
 {{- printf "postgresql://%s:$(%s)@%s:%d/%s%s" $user $cred.envVar $host $port $db $tlsQuery -}}
 {{- else -}}
@@ -1020,11 +1026,11 @@ app.kubernetes.io/component: tools-mongodb
 {{- $port := int .Values.toolsDatabase.mongodb.service.port -}}
 {{- if .Values.toolsDatabase.mongodb.auth.enabled -}}
 {{- $user := .Values.toolsDatabase.mongodb.auth.rootUsername -}}
-{{- $tlsSuffix := ternary "&tls=true&tlsCAFile=/etc/secure-mcp/tls/ca.crt" "" .Values.tls.enabled -}}
+{{- $tlsSuffix := ternary "&tls=true&tlsCAFile=/etc/secure-mcp-tls/ca.crt" "" .Values.tls.enabled -}}
 {{- $cred := fromJson (include "secure-mcp.cred.mongodb" .) -}}
 {{- printf "mongodb://%s:$(%s)@%s:%d/?authSource=admin%s" $user $cred.envVar $host $port $tlsSuffix -}}
 {{- else -}}
-{{- $tlsSuffix := ternary "/?tls=true&tlsCAFile=/etc/secure-mcp/tls/ca.crt" "" .Values.tls.enabled -}}
+{{- $tlsSuffix := ternary "/?tls=true&tlsCAFile=/etc/secure-mcp-tls/ca.crt" "" .Values.tls.enabled -}}
 {{- printf "mongodb://%s:%d%s" $host $port $tlsSuffix -}}
 {{- end -}}
 {{- else -}}
@@ -1060,7 +1066,7 @@ app.kubernetes.io/component: tools-redis
 {{- $port := int .Values.toolsDatabase.redis.service.port -}}
 {{- $db := int .Values.toolsDatabase.redis.database -}}
 {{- $scheme := ternary "rediss" "redis" .Values.tls.enabled -}}
-{{- $tlsQuery := ternary "?ssl_ca_certs=/etc/secure-mcp/tls/ca.crt&ssl_cert_reqs=required" "" .Values.tls.enabled -}}
+{{- $tlsQuery := ternary "?ssl_ca_certs=/etc/secure-mcp-tls/ca.crt&ssl_cert_reqs=required" "" .Values.tls.enabled -}}
 {{- if .Values.toolsDatabase.redis.auth.enabled -}}
 {{- $cred := fromJson (include "secure-mcp.cred.toolsRedis" .) -}}
 {{- printf "%s://:$(%s)@%s:%d/%d%s" $scheme $cred.envVar $host $port $db $tlsQuery -}}
@@ -1100,7 +1106,14 @@ app.kubernetes.io/component: vault
 
 {{- define "secure-mcp.secretManager.provider" -}}
 {{- if .Values.secretManager.provider -}}
-{{- lower .Values.secretManager.provider -}}
+{{- $p := lower (trim .Values.secretManager.provider) | replace " " "_" | replace "-" "_" -}}
+{{- if has $p (list "gcp" "google" "google_secret_manager" "google_cloud_secret_manager" "gsm") -}}
+gcp
+{{- else if has $p (list "vault" "hashicorp" "hashicorp_vault" "hcv") -}}
+vault
+{{- else -}}
+{{- $p -}}
+{{- end -}}
 {{- else if or .Values.vault.enabled ((default (dict) .Values.credentials.vault).enabled) -}}
 vault
 {{- else -}}

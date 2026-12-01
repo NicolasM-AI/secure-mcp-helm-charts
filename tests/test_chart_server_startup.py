@@ -25,8 +25,37 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CHART_DIR = REPO_ROOT / "charts" / "secure-mcp"
-SERVER_REPO = (REPO_ROOT.parent / "secure-mcp").resolve()
-VENV_PYTHON = SERVER_REPO / ".venv" / "bin" / "python"
+SERVER_REPO = next(
+    (
+        p.resolve()
+        for p in (REPO_ROOT.parent / "secure-mcp-community", REPO_ROOT.parent / "secure-mcp")
+        if p.is_dir()
+    ),
+    (REPO_ROOT.parent / "secure-mcp-community").resolve(),
+)
+VENV_PYTHON = next(
+    (
+        Path(os.path.abspath(p))
+        for p in (
+            SERVER_REPO / ".venv" / "bin" / "python",
+            REPO_ROOT.parent / "secure-mcp" / ".venv" / "bin" / "python",
+        )
+        if p.is_file()
+    ),
+    SERVER_REPO / ".venv" / "bin" / "python",
+)
+COMMUNITY_DOCKER_IMAGE = "nmeric1/secure-mcp:0.1.0"
+
+
+def _has_local_docker_image(image_ref: str) -> bool:
+    if not shutil.which("docker"):
+        return False
+    res = subprocess.run(
+        ["docker", "image", "inspect", image_ref],
+        capture_output=True,
+        text=True,
+    )
+    return res.returncode == 0
 
 
 def _find_free_port() -> int:
@@ -130,7 +159,7 @@ def _materialize_pod_runtime(
                 os.chmod(target, 0o600)
 
     def _rewrite_mounts(val: str) -> str:
-        return val.replace("/etc/secure-mcp/tls", str(tls_dir)).replace(
+        return val.replace("/etc/secure-mcp-tls", str(tls_dir)).replace(
             "/etc/secure-mcp", str(etc_dir)
         )
 
@@ -170,6 +199,11 @@ class TestSeparatedHelmChartAndServerStartup(unittest.TestCase):
                 "rateLimitCache.provider=valkey",
             ],
             ["toolsDatabase.type=json", "toolsDatabase.deploy=false"],
+            [
+                "toolsDatabase.type=firestore",
+                "toolsDatabase.deploy=false",
+                "toolsDatabase.firestore.projectId=my-firestore-proj",
+            ],
             ["toolsDatabase.type=memory", "toolsDatabase.deploy=false", "tls.clientAuth=true"],
             [
                 "vault.enabled=false",
@@ -193,13 +227,18 @@ class TestSeparatedHelmChartAndServerStartup(unittest.TestCase):
     def test_02_deployment_overrides_broken_uv_run_and_orders_urls_before_secrets(self) -> None:
         docs = _render_manifests()
         kn = _by_kind_name(docs)
-        srv = kn[("Deployment", "secure-mcp")]["spec"]["template"]["spec"]["containers"][0]
+        pod_spec = kn[("Deployment", "secure-mcp")]["spec"]["template"]["spec"]
+        srv = pod_spec["containers"][0]
+
+        self.assertEqual(srv["image"], COMMUNITY_DOCKER_IMAGE)
+        self.assertEqual(pod_spec.get("securityContext", {}).get("fsGroup"), 10001)
 
         # Must ALWAYS set command (even in default fileContent/existingSecret mode) and NEVER use `uv run server.py`
         self.assertIn("command", srv)
         joined_cmd = " ".join(srv["command"])
         self.assertNotIn('"uv", "run", "server.py"', joined_cmd)
         self.assertIn(".venv", joined_cmd)
+        self.assertIn("src/server.py", joined_cmd)
         self.assertIn("os.execv(target_py", joined_cmd)
 
         # URL env vars must precede secretKeyRef password env vars so kubelet never injects raw unencoded passwords
@@ -230,6 +269,29 @@ class TestSeparatedHelmChartAndServerStartup(unittest.TestCase):
         )
         self.assertEqual(gcp_env["SECRET_MANAGER_PROVIDER"], "gcp")
         self.assertNotIn("SECRET_MANAGER_KEY", gcp_env)
+
+        # 2b. Firestore registry + GCP SA file + schemaControl=false
+        fs_docs = _render_manifests(
+            [
+                "vault.enabled=false",
+                "server.schemaControl=false",
+                "toolsDatabase.type=firestore",
+                "toolsDatabase.deploy=false",
+                "toolsDatabase.firestore.projectId=fs-proj",
+                "toolsDatabase.firestore.collection=custom_tools",
+                "secretManager.provider=google_secret_manager",
+                "secretManager.gcpCredentialsFile=/var/secrets/gcp/sa.json",
+            ]
+        )
+        fs_env = _env_dict(
+            _by_kind_name(fs_docs)[("Deployment", "secure-mcp")]["spec"]["template"]["spec"]["containers"][0]
+        )
+        self.assertEqual(fs_env["REGISTRY_SOURCE"], "firestore")
+        self.assertEqual(fs_env["GOOGLE_CLOUD_PROJECT"], "fs-proj")
+        self.assertEqual(fs_env["FIRESTORE_COLLECTION"], "custom_tools")
+        self.assertEqual(fs_env["SCHEMA_CONTROL_ENABLED"], "false")
+        self.assertEqual(fs_env["SECRET_MANAGER_PROVIDER"], "gcp")
+        self.assertEqual(fs_env["SECRET_MANAGER_KEY"], "/var/secrets/gcp/sa.json")
 
         # 3. Vault AppRole mode (without static vaultRootToken) uses approle in fetch-vault-secrets
         ar_docs = _render_manifests(
@@ -391,11 +453,11 @@ class TestSeparatedHelmChartAndServerStartup(unittest.TestCase):
             self.assertIn("exec", srv_container["readinessProbe"])
 
             probe_cmd_liveness = [
-                part.replace("/etc/secure-mcp/tls", str(tls_dir))
+                part.replace("/etc/secure-mcp-tls", str(tls_dir))
                 for part in srv_container["livenessProbe"]["exec"]["command"]
             ]
             probe_cmd_readiness = [
-                part.replace("/etc/secure-mcp/tls", str(tls_dir))
+                part.replace("/etc/secure-mcp-tls", str(tls_dir))
                 for part in srv_container["readinessProbe"]["exec"]["command"]
             ]
 
@@ -593,6 +655,182 @@ class TestSeparatedHelmChartAndServerStartup(unittest.TestCase):
             venv = _env_dict(vault_ctr)
             self.assertEqual(venv.get("SKIP_CHOWN"), "true")
             self.assertEqual(venv.get("SKIP_SETCAP"), "true")
+
+    @unittest.skipUnless(
+        _has_local_docker_image(COMMUNITY_DOCKER_IMAGE),
+        f"Local Docker image {COMMUNITY_DOCKER_IMAGE} is required for live container startup test",
+    )
+    def test_09_live_community_docker_image_startup_with_runtime_secrets_and_tls(self) -> None:
+        host_port = _find_free_port()
+        seed_tools = [
+            {
+                "identity": {
+                    "name": "docker_community_echo",
+                    "description": "Tool loaded inside nmeric1/secure-mcp container",
+                    "version": "1.0.0",
+                },
+                "connection": {
+                    "method": "GET",
+                    "url": "https://localhost/v1/echo",
+                    "auth_mechanism": "token",
+                },
+            }
+        ]
+        # Also include `"host": "127.0.0.1"` inside serverConfig to verify the chart enforces
+        # `server.host=0.0.0.0` so Docker port publishing and Kubernetes probes remain reachable.
+        server_cfg = {"host": "127.0.0.1", "scope": "read write"}
+        docs = _render_manifests(
+            set_args=[
+                "server.port=8000",
+                "server.host=0.0.0.0",
+                "server.mockMode=true",
+                "toolsDatabase.type=json",
+                "toolsDatabase.deploy=false",
+                "rateLimitCache.enabled=false",
+                "observabilityCache.enabled=false",
+                "vault.enabled=false",
+            ],
+            set_json_args=[
+                f"server.toolsJson={json.dumps(seed_tools)}",
+                f"server.serverConfig={json.dumps(server_cfg)}",
+            ],
+        )
+
+        kn = _by_kind_name(docs)
+        srv_ctr = kn[("Deployment", "secure-mcp")]["spec"]["template"]["spec"]["containers"][0]
+        rendered_image = srv_ctr["image"]
+        self.assertEqual(rendered_image, COMMUNITY_DOCKER_IMAGE)
+
+        secrets_by_name: Dict[str, Dict[str, bytes]] = {
+            name: {k: base64.b64decode(v) for k, v in (doc.get("data") or {}).items()}
+            for (kind, name), doc in kn.items()
+            if kind == "Secret"
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            os.chmod(tmp_path, 0o755)
+            cfg_dir = tmp_path / "config"
+            tls_dir = tmp_path / "tls"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            tls_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(cfg_dir, 0o755)
+            os.chmod(tls_dir, 0o755)
+
+            for fname, content in (kn[("ConfigMap", "secure-mcp-config")].get("data") or {}).items():
+                fpath = cfg_dir / fname
+                fpath.write_text(content, encoding="utf-8")
+                os.chmod(fpath, 0o644)
+
+            for fname, raw_bytes in secrets_by_name["secure-mcp-server-tls"].items():
+                fpath = tls_dir / fname
+                fpath.write_bytes(raw_bytes)
+                os.chmod(fpath, 0o644)
+
+            ca_cert_path = tls_dir / "ca.crt"
+            container_name = f"helm-test-mcp-{host_port}"
+            docker_cmd: List[str] = [
+                "docker",
+                "run",
+                "--rm",
+                "--name",
+                container_name,
+                "-p",
+                f"127.0.0.1:{host_port}:8000",
+                "-v",
+                f"{cfg_dir}:/etc/secure-mcp:ro",
+                "-v",
+                f"{tls_dir}:/etc/secure-mcp-tls:ro",
+            ]
+            for entry in srv_ctr.get("env", []):
+                ename = entry["name"]
+                if "value" in entry:
+                    docker_cmd.extend(["-e", f"{ename}={entry['value']}"])
+                elif "valueFrom" in entry and "secretKeyRef" in entry["valueFrom"]:
+                    ref = entry["valueFrom"]["secretKeyRef"]
+                    sec_data = secrets_by_name.get(ref["name"], {})
+                    if ref["key"] in sec_data:
+                        docker_cmd.extend(["-e", f"{ename}={sec_data[ref['key']].decode('utf-8')}"])
+                    elif not ref.get("optional"):
+                        raise KeyError(f"Missing required secret {ref['name']}[{ref['key']}]")
+
+            raw_cmd = list(srv_ctr.get("command") or [])
+            raw_args = list(srv_ctr.get("args") or [])
+            if raw_cmd:
+                docker_cmd.extend(["--entrypoint", raw_cmd[0]])
+            docker_cmd.append(rendered_image)
+            if len(raw_cmd) > 1:
+                docker_cmd.extend(raw_cmd[1:])
+            docker_cmd.extend(raw_args)
+
+            proc = subprocess.Popen(
+                docker_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                ssl_ctx = ssl.create_default_context(cafile=str(ca_cert_path))
+                ready_payload: Optional[Dict[str, Any]] = None
+                for _ in range(100):
+                    if proc.poll() is not None:
+                        out, err = proc.communicate(timeout=5)
+                        self.fail(
+                            f"Docker container exited prematurely (code={proc.returncode}):\nSTDOUT:\n{out}\nSTDERR:\n{err}"
+                        )
+                    try:
+                        with urllib.request.urlopen(
+                            f"https://localhost:{host_port}/readyz", context=ssl_ctx, timeout=2
+                        ) as resp:
+                            if resp.status == 200:
+                                ready_payload = json.loads(resp.read().decode("utf-8"))
+                                break
+                    except Exception:
+                        time.sleep(0.1)
+
+                self.assertIsNotNone(
+                    ready_payload, "Timed out waiting for HTTPS /readyz on nmeric1/secure-mcp container"
+                )
+                assert ready_payload is not None
+                self.assertEqual(ready_payload["status"], "ready")
+                self.assertTrue(ready_payload["tls_enabled"])
+                self.assertEqual(ready_payload["registry_source"], "json")
+                self.assertEqual(ready_payload["loaded_tools"], 1)
+
+                mcp_init_req = urllib.request.Request(
+                    f"https://localhost:{host_port}/mcp",
+                    data=json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {
+                                "protocolVersion": "2024-11-05",
+                                "capabilities": {},
+                                "clientInfo": {"name": "helm-docker-test", "version": "1.0.0"},
+                            },
+                        }
+                    ).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Accept": "application/json, text/event-stream",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(mcp_init_req, context=ssl_ctx, timeout=5) as m_resp:
+                    self.assertEqual(m_resp.status, 200)
+                    self.assertIn("Universal API Proxy", m_resp.read().decode("utf-8"))
+            finally:
+                subprocess.run(["docker", "rm", "-f", container_name], capture_output=True)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
 
 
 if __name__ == "__main__":

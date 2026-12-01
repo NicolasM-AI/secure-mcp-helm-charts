@@ -576,12 +576,12 @@ When `tls.enabled=true` *(default)*, all traffic across the release is encrypted
 | :--- | :--- | :--- |
 | **Ingress $\rightarrow$ Server** | `HTTPS` (`backend-protocol: HTTPS` / `serversscheme: https`) | Auto-configured NGINX & Traefik annotations + Ingress TLS secret |
 | **Kubelet Probes $\rightarrow$ Server** | `HTTPS` (`/healthz`, `/readyz`) | Automatic `scheme: HTTPS` override on HTTP probes |
-| **Server $\rightarrow$ Rate-Limit Cache** | `rediss://` or `valkeys://` (`--port 0 --tls-port 6379`) | `?ssl_ca_certs=/etc/secure-mcp/tls/ca.crt&ssl_cert_reqs=required` |
-| **Server $\rightarrow$ Observability Cache** | `rediss://` or `valkeys://` (`--port 0 --tls-port 6379`) | `?ssl_ca_certs=/etc/secure-mcp/tls/ca.crt&ssl_cert_reqs=required` |
-| **Server $\rightarrow$ PostgreSQL** | TLSv1.2+ (`ssl=on`, `pg_hba.conf` `hostssl ... scram-sha-256`, `hostnossl ... reject`) | `?sslmode=verify-full&sslrootcert=/etc/secure-mcp/tls/ca.crt` |
-| **Server $\rightarrow$ MongoDB** | `--tlsMode requireTLS` (`combined.pem`) | `&tls=true&tlsCAFile=/etc/secure-mcp/tls/ca.crt` |
-| **Server $\rightarrow$ Redis Tools DB** | `rediss://` (`--port 0 --tls-port 6379`) | `?ssl_ca_certs=/etc/secure-mcp/tls/ca.crt&ssl_cert_reqs=required` |
-| **Server $\rightarrow$ HashiCorp Vault** | `https://` (`tls_min_version = "tls12"`) | `VAULT_CACERT=/etc/secure-mcp/tls/ca.crt` |
+| **Server $\rightarrow$ Rate-Limit Cache** | `rediss://` or `valkeys://` (`--port 0 --tls-port 6379`) | `?ssl_ca_certs=/etc/secure-mcp-tls/ca.crt&ssl_cert_reqs=required` |
+| **Server $\rightarrow$ Observability Cache** | `rediss://` or `valkeys://` (`--port 0 --tls-port 6379`) | `?ssl_ca_certs=/etc/secure-mcp-tls/ca.crt&ssl_cert_reqs=required` |
+| **Server $\rightarrow$ PostgreSQL** | TLSv1.2+ (`ssl=on`, `pg_hba.conf` `hostssl ... scram-sha-256`, `hostnossl ... reject`) | `?sslmode=verify-full&sslrootcert=/etc/secure-mcp-tls/ca.crt` |
+| **Server $\rightarrow$ MongoDB** | `--tlsMode requireTLS` (`combined.pem`) | `&tls=true&tlsCAFile=/etc/secure-mcp-tls/ca.crt` |
+| **Server $\rightarrow$ Redis Tools DB** | `rediss://` (`--port 0 --tls-port 6379`) | `?ssl_ca_certs=/etc/secure-mcp-tls/ca.crt&ssl_cert_reqs=required` |
+| **Server $\rightarrow$ HashiCorp Vault** | `https://` (`tls_min_version = "tls12"`) | `VAULT_CACERT=/etc/secure-mcp-tls/ca.crt` |
 
 ### Automatic PKI vs. Bring-Your-Own Certificates (cert-manager)
 
@@ -732,7 +732,7 @@ toolsDatabase:
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `replicaCount` | `int` | `1` | Number of `secure-mcp` server replicas (ignored when `autoscaling.enabled=true`) |
-| `image.repository` | `string` | `"secure-mcp"` | Server container image repository |
+| `image.repository` | `string` | `"nmeric1/secure-mcp"` | Server container image repository |
 | `image.pullPolicy` | `string` | `"IfNotPresent"` | Server image pull policy |
 | `image.tag` | `string` | `""` | Overrides image tag (defaults to `.Chart.AppVersion`, `"0.1.0"`) |
 | `imagePullSecrets` | `list` | `[]` | Image pull secret references applied to all deployed pods |
@@ -744,7 +744,7 @@ toolsDatabase:
 | `serviceAccount.name` | `string` | `""` | Explicit ServiceAccount name (defaults to `<fullname>`) |
 | `podAnnotations` | `object` | `{}` | Extra annotations on server pods |
 | `podLabels` | `object` | `{}` | Extra labels on server pods |
-| `podSecurityContext` | `object` | `{}` | Server pod-level security context |
+| `podSecurityContext` | `object` | `{fsGroup: 10001}` | Server pod-level security context (aligns volume group permissions with non-root `mcp` user `10001:10001`) |
 | `securityContext` | `object` | `{}` | Server container-level security context |
 | `service.type` | `string` | `"ClusterIP"` | Server Kubernetes `Service` type (`ClusterIP`, `NodePort`, `LoadBalancer`) |
 | `service.port` | `int` | `8000` | Server Service TCP port |

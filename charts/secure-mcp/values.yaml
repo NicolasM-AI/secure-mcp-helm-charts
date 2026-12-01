@@ -6,7 +6,7 @@
 replicaCount: 1
 
 image:
-  repository: secure-mcp
+  repository: nmeric1/secure-mcp
   pullPolicy: IfNotPresent
   # Overrides the image tag whose default is the chart appVersion.
   tag: ""
@@ -154,6 +154,7 @@ server:
   tokenUrl: "https://localhost"
   scope: "default"
   mockMode: false
+  schemaControl: true
 
   # OAuth2 credentials (never passed in clear text; supply via secure file, env var, existingSecret, or Vault/SecretManager)
   oauth:
@@ -272,7 +273,9 @@ serviceAccount:
 
 podAnnotations: {}
 podLabels: {}
-podSecurityContext: {}
+# Matches non-root `USER mcp` (10001:10001) in `nmeric1/secure-mcp` so mounted Secrets/CSI files are group-readable.
+podSecurityContext:
+  fsGroup: 10001
 securityContext: {}
 
 service:
@@ -390,10 +393,10 @@ rateLimitCache:
   affinity: {}
 
 # -----------------------------------------------------------------------------
-# Tools Database Pod (PostgreSQL + pgvector, MongoDB, or Redis)
+# Tools Database Pod (PostgreSQL + pgvector, MongoDB, Redis, Firestore, JSON, or Memory)
 # -----------------------------------------------------------------------------
 toolsDatabase:
-  # Backend type: "postgres" (or "postgre"/"postgresql"), "mongodb" (or "mongo"), "redis", "json", or "memory"
+  # Backend type: "postgres" (or "postgre"/"postgresql"), "mongodb" (or "mongo"), "redis", "firestore", "json", or "memory"
   type: "postgres"
   # Deploy a dedicated database pod in the cluster for the selected toolsDatabase.type
   deploy: true
@@ -571,6 +574,11 @@ toolsDatabase:
     tolerations: []
     affinity: {}
 
+  # 4. Google Cloud Firestore Tools Database (managed GCP service; no in-cluster pod deployed)
+  firestore:
+    projectId: ""
+    collection: "tools"
+
 # -----------------------------------------------------------------------------
 # HashiCorp Vault Pod & Secret Manager Configuration
 # -----------------------------------------------------------------------------
@@ -636,8 +644,10 @@ secretManager:
   provider: ""
   # Used when vault.enabled=false and secretManager.provider="vault"
   externalVaultAddr: ""
-  # Name of the environment variable holding the Vault token (never clear-text)
+  # Name of the environment variable holding the Vault token (or GCP credentials env var; never clear-text)
   keyEnvVar: "VAULT_TOKEN"
+  # Optional mounted GCP service account JSON file path inside the container (when provider="gcp"; omit for ADC / Workload Identity)
+  gcpCredentialsFile: ""
   # Optional Vault Kubernetes ServiceAccount auth role (avoids static Vault tokens)
   k8sRole: ""
   # Optional pre-existing Kubernetes Secret with `role-id` and `secret-id` for Vault AppRole auth

@@ -48,6 +48,10 @@
 {{- $hasFrontendAuthCfg := not (empty .Values.server.frontendAuthConfig) -}}
 {{- $hasAgentOnboardingCfg := not (empty .Values.server.agentOnboardingConfig) -}}
 {{- $hasServerCfg := not (empty .Values.server.serverConfig) -}}
+{{- $schemaControl := true -}}
+{{- if hasKey .Values.server "schemaControl" -}}
+{{- $schemaControl = .Values.server.schemaControl -}}
+{{- end -}}
 {{- $hasToolsJson := ne (include "secure-mcp.hasConfigMapToolsJson" .) "" -}}
 {{- $hasConfigMap := or $hasGatewayCfg $hasFrontendAuthCfg $hasAgentOnboardingCfg $hasServerCfg $hasToolsJson -}}
 {{- $hasCustomVaultCa := and (eq $smProvider "vault") (not $cv.tlsSkipVerify) (not (empty $cv.tlsSecretName)) -}}
@@ -329,7 +333,27 @@ spec:
                       time.sleep(1)
               {{- end }}
 
-              server_script = "server.py" if os.path.isfile("server.py") else "/app/server.py"
+              if os.environ.get("SERVER_CONFIG") and os.environ.get("MCP_TRANSPORT", "streamable-http") != "stdio":
+                  if (
+                      os.environ.get("HOST")
+                      and "--host" not in cli_extra_args
+                      and not any(a.startswith("--host=") for a in cli_extra_args)
+                  ):
+                      cli_extra_args = ["--host", os.environ["HOST"], *cli_extra_args]
+                  if (
+                      os.environ.get("PORT")
+                      and "--port" not in cli_extra_args
+                      and not any(a.startswith("--port=") for a in cli_extra_args)
+                  ):
+                      cli_extra_args = ["--port", os.environ["PORT"], *cli_extra_args]
+
+              server_candidates = (
+                  "src/server.py",
+                  "/app/src/server.py",
+                  "server.py",
+                  "/app/server.py",
+              )
+              server_script = next((p for p in server_candidates if os.path.isfile(p)), "/app/src/server.py")
               # Execute server.py directly with the project virtualenv Python (never `uv run server.py`,
               # which triggers PEP 723 isolated script resolution and omits pyproject.toml dependencies).
               os.execv(target_py, [target_py, server_script, *cli_extra_args])
@@ -357,17 +381,19 @@ spec:
               value: {{ .Values.server.scope | quote }}
             - name: MOCK_MODE
               value: {{ ternary "true" "false" .Values.server.mockMode | quote }}
+            - name: SCHEMA_CONTROL_ENABLED
+              value: {{ ternary "true" "false" $schemaControl | quote }}
             {{- if $tlsOn }}
             - name: TLS_CERTFILE
-              value: /etc/secure-mcp/tls/tls.crt
+              value: /etc/secure-mcp-tls/tls.crt
             - name: TLS_KEYFILE
-              value: /etc/secure-mcp/tls/tls.key
+              value: /etc/secure-mcp-tls/tls.key
             - name: TLS_CA_CERTS
-              value: /etc/secure-mcp/tls/ca.crt
+              value: /etc/secure-mcp-tls/ca.crt
             - name: SSL_CERT_FILE
-              value: /etc/secure-mcp/tls/ca.crt
+              value: /etc/secure-mcp-tls/ca.crt
             - name: REQUESTS_CA_BUNDLE
-              value: /etc/secure-mcp/tls/ca.crt
+              value: /etc/secure-mcp-tls/ca.crt
             - name: TLS_CLIENT_AUTH
               value: {{ ternary "true" "false" .Values.tls.clientAuth | quote }}
             {{- end }}
@@ -522,6 +548,14 @@ spec:
               value: {{ $dbCred.filePath | quote }}
             {{- end }}
             {{- end }}
+            {{- else if eq $dbType "firestore" }}
+            {{- $fsCfg := default (dict) .Values.toolsDatabase.firestore }}
+            {{- if $fsCfg.projectId }}
+            - name: GOOGLE_CLOUD_PROJECT
+              value: {{ $fsCfg.projectId | quote }}
+            {{- end }}
+            - name: FIRESTORE_COLLECTION
+              value: {{ default "tools" $fsCfg.collection | quote }}
             {{- else if eq $dbType "json" }}
             - name: TOOLS_PATH
               value: {{ default "/etc/secure-mcp/tools.json" .Values.server.toolsPath | quote }}
@@ -539,14 +573,14 @@ spec:
               value: "true"
             {{- else if $tlsOn }}
             - name: VAULT_CACERT
-              value: /etc/secure-mcp/tls/ca.crt
+              value: /etc/secure-mcp-tls/ca.crt
             {{- else if $hasCustomVaultCa }}
             - name: VAULT_CACERT
-              value: /etc/secure-mcp/vault-tls/ca.crt
+              value: /etc/secure-mcp-vault-tls/ca.crt
             {{- end }}
             {{- if $hasCustomVaultCa }}
             - name: MCP_EXTRA_VAULT_CA
-              value: /etc/secure-mcp/vault-tls/ca.crt
+              value: /etc/secure-mcp-vault-tls/ca.crt
             {{- end }}
             - name: VAULT_MOUNT_POINT
               value: {{ coalesce $cv.mountPoint .Values.vault.mountPoint "secret" | quote }}
@@ -596,6 +630,9 @@ spec:
             - name: SECRET_MANAGER_KEY
               value: {{ $keyEnv | quote }}
             {{- end }}
+            {{- else if and (eq $smProvider "gcp") .Values.secretManager.gcpCredentialsFile }}
+            - name: SECRET_MANAGER_KEY
+              value: {{ .Values.secretManager.gcpCredentialsFile | quote }}
             {{- else if and .Values.secretManager.keyEnvVar (ne $keyEnv "VAULT_TOKEN") }}
             - name: SECRET_MANAGER_KEY
               value: {{ $keyEnv | quote }}
@@ -629,7 +666,7 @@ spec:
           {{- $lpPath := default "/healthz" $lp.httpGet.path }}
           {{- $lpTimeout := int (default 5 $lp.timeoutSeconds) }}
           {{- $_ := unset $lp "httpGet" }}
-          {{- $_ := set $lp "exec" (dict "command" (list "python3" "-c" (printf "import ssl, urllib.request; ctx = ssl.create_default_context(cafile='/etc/secure-mcp/tls/ca.crt'); ctx.load_cert_chain('/etc/secure-mcp/tls/tls.crt', '/etc/secure-mcp/tls/tls.key'); r = urllib.request.urlopen('https://127.0.0.1:%d%s', context=ctx, timeout=%d); assert 200 <= r.status < 400" (int .Values.server.port) $lpPath $lpTimeout))) }}
+          {{- $_ := set $lp "exec" (dict "command" (list "python3" "-c" (printf "import ssl, urllib.request; ctx = ssl.create_default_context(cafile='/etc/secure-mcp-tls/ca.crt'); ctx.load_cert_chain('/etc/secure-mcp-tls/tls.crt', '/etc/secure-mcp-tls/tls.key'); r = urllib.request.urlopen('https://127.0.0.1:%d%s', context=ctx, timeout=%d); assert 200 <= r.status < 400" (int .Values.server.port) $lpPath $lpTimeout))) }}
           {{- else }}
           {{- $_ := set $lp.httpGet "scheme" "HTTPS" }}
           {{- end }}
@@ -644,7 +681,7 @@ spec:
           {{- $rpPath := default "/readyz" $rp.httpGet.path }}
           {{- $rpTimeout := int (default 5 $rp.timeoutSeconds) }}
           {{- $_ := unset $rp "httpGet" }}
-          {{- $_ := set $rp "exec" (dict "command" (list "python3" "-c" (printf "import ssl, urllib.request; ctx = ssl.create_default_context(cafile='/etc/secure-mcp/tls/ca.crt'); ctx.load_cert_chain('/etc/secure-mcp/tls/tls.crt', '/etc/secure-mcp/tls/tls.key'); r = urllib.request.urlopen('https://127.0.0.1:%d%s', context=ctx, timeout=%d); assert 200 <= r.status < 400" (int .Values.server.port) $rpPath $rpTimeout))) }}
+          {{- $_ := set $rp "exec" (dict "command" (list "python3" "-c" (printf "import ssl, urllib.request; ctx = ssl.create_default_context(cafile='/etc/secure-mcp-tls/ca.crt'); ctx.load_cert_chain('/etc/secure-mcp-tls/tls.crt', '/etc/secure-mcp-tls/tls.key'); r = urllib.request.urlopen('https://127.0.0.1:%d%s', context=ctx, timeout=%d); assert 200 <= r.status < 400" (int .Values.server.port) $rpPath $rpTimeout))) }}
           {{- else }}
           {{- $_ := set $rp.httpGet "scheme" "HTTPS" }}
           {{- end }}
@@ -666,12 +703,12 @@ spec:
             {{- end }}
             {{- if $tlsOn }}
             - name: server-tls
-              mountPath: /etc/secure-mcp/tls
+              mountPath: /etc/secure-mcp-tls
               readOnly: true
             {{- end }}
             {{- if $hasCustomVaultCa }}
             - name: server-vault-ca
-              mountPath: /etc/secure-mcp/vault-tls
+              mountPath: /etc/secure-mcp-vault-tls
               readOnly: true
             {{- end }}
             {{- if $useVaultInit }}
