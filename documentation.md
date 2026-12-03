@@ -10,15 +10,21 @@ The `secure-mcp` chart deploys the **Secure MCP — Universal API Proxy & Tool R
 
 1. [Repository Structure](#1-repository-structure)
 2. [Architecture & Topology](#2-architecture--topology)
-3. [Prerequisites](#3-prerequisites)
+3. [Prerequisites & Cluster Compatibility](#3-prerequisites--cluster-compatibility)
+   - [3.1 Version & Core Cluster Requirements](#31-version--core-cluster-requirements)
+   - [3.2 StorageClass Matrix by Cloud Provider & Local Environment](#32-storageclass-matrix-by-cloud-provider--local-environment)
+   - [3.3 Ingress Controller Requirements & Routing](#33-ingress-controller-requirements--routing)
+   - [3.4 Host Tooling](#34-host-tooling)
 4. [Zero-Cleartext Credential Enforcement](#4-zero-cleartext-credential-enforcement)
 5. [Installation & Credential Delivery Modes](#5-installation--credential-delivery-modes)
+   - [Quick Start: Deploy in Under 2 Minutes](#quick-start-deploy-in-under-2-minutes)
    - [Using `scripts/helm-install.sh`](#using-scriptshelm-installsh)
    - [Mode 1: Secure Files (`--set-file`, `-f`, or Mounted Volumes)](#mode-1-secure-files---set-file--f-or-mounted-volumes)
    - [Mode 2: Environment Variables (`--from-env` or In-Pod Env Refs)](#mode-2-environment-variables---from-env-or-in-pod-env-refs)
    - [Mode 3: Pre-Existing Kubernetes Secrets](#mode-3-pre-existing-kubernetes-secrets)
    - [Mode 4: HashiCorp Vault (Zero Kubernetes Password Secrets)](#mode-4-hashicorp-vault-zero-kubernetes-password-secrets)
    - [Mode 5: Deploying on GKE with Config Delivery / Config Sync](#mode-5-deploying-on-gke-with-config-delivery--config-sync)
+   - [Mode 6: Cluster-Specific Deployment Recipes (Kind/Minikube, GKE, EKS, AKS)](#mode-6-cluster-specific-deployment-recipes)
 6. [End-to-End TLS / HTTPS & mTLS](#6-end-to-end-tls--https--mtls)
 7. [Component Configuration Guide](#7-component-configuration-guide)
    - [Secure MCP Server (`server.*`)](#71-secure-mcp-server-server)
@@ -111,13 +117,63 @@ flowchart LR
 
 ---
 
-## 3. Prerequisites
+## 3. Prerequisites & Cluster Compatibility
 
-- **Kubernetes**: `1.23+` (uses `apps/v1`, `networking.k8s.io/v1`, `autoscaling/v2`, and `policy/v1`).
+### 3.1 Version & Core Cluster Requirements
+
+- **Kubernetes**: `1.23+` (compatible with `1.23` through `1.32+`). The chart utilizes modern API versions:
+  - `apps/v1` (`Deployment`, `StatefulSet`)
+  - `networking.k8s.io/v1` (`Ingress`)
+  - `autoscaling/v2` (`HorizontalPodAutoscaler`)
+  - `policy/v1` (`PodDisruptionBudget`)
 - **Helm**: `3.8+` or `4.x`.
-- **Persistent Storage**: A default `StorageClass` (or explicit `*.persistence.storageClass`) when deploying persistent StatefulSets (`toolsDatabase.*.persistence.enabled` is `true` by default).
-- **Host Tooling (Optional)**:
-  - `bash` and `python3` if using `charts/secure-mcp/scripts/helm-install.sh --from-env`.
+- **RBAC**: Standard cluster permissions to create ServiceAccounts, ConfigMaps, Secrets, Services, Deployments, and StatefulSets in the target namespace.
+- **Pod Security Standards (PSS)**: Workloads are configured to comply with the **Restricted** Pod Security Standard where feasible:
+  - Non-root user (`runAsUser: 10001`, `runAsGroup: 10001`, `fsGroup: 10001`).
+  - Read-only root filesystem where supported.
+  - Dropped Linux capabilities (`drop: ["ALL"]`).
+
+### 3.2 StorageClass Matrix by Cloud Provider & Local Environment
+
+Deploying stateful components (`toolsDatabase.postgres`, `toolsDatabase.mongodb`, `toolsDatabase.redis`, or `vault` in `standalone` mode) requires a Kubernetes `StorageClass` capable of provisioning `ReadWriteOnce` persistent volumes:
+
+| Cluster Environment | Default StorageClass | Storage Notes & Action Items |
+| :--- | :--- | :--- |
+| **Local (Kind)** | `standard` (rancher.io/local-path) | Works out of the box. No configuration needed. |
+| **Local (Minikube)** | `standard` (k8s.io/minikube-hostpath) | Works out of the box with standard addon `storage-provisioner`. |
+| **Local (k3s / k3d)** | `local-path` | Enabled by default via Rancher Local Path Provisioner. |
+| **Google Cloud GKE (Standard)** | `standard-rwo` (Compute Engine persistent disk) | Configured by default. |
+| **Google Cloud GKE (Autopilot)** | `standard-rwo` | Configured by default. Resource requests/limits are automatically scaled to meet Autopilot minimums. |
+| **Amazon Web Services (EKS)** | `gp2` or `gp3` | **Requires AWS EBS CSI Driver**: AWS EKS does not bundle an in-tree provisioner in modern versions (`1.23+`). Install the `aws-ebs-csi-driver` add-on before installing persistent stateful workloads. |
+| **Microsoft Azure (AKS)** | `managed-csi` or `default` | Configured by default via Azure Disk CSI driver. |
+| **Custom / Bare Metal** | Explicit `storageClass` | Set `toolsDatabase.postgres.persistence.storageClass`, `rateLimitCache.persistence.storageClass`, and `vault.persistence.storageClass` to your storage class name (e.g. `nfs-client`, `longhorn`, `ceph-rbd`). |
+
+### 3.3 Ingress Controller Requirements & Routing
+
+When exposing Secure MCP externally via `ingress.enabled=true`:
+
+- **NGINX Ingress Controller (`ingressClassName: "nginx"`)**:
+  - The chart automatically injects `nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"` when `tls.enabled=true`.
+  - Supports streaming HTTP (`server.transport="streamable-http"`) and SSE (`server.transport="sse"`). Disable proxy buffering for streaming:
+    ```yaml
+    ingress:
+      annotations:
+        nginx.ingress.kubernetes.io/proxy-buffering: "off"
+        nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    ```
+- **Traefik Ingress Controller (`ingressClassName: "traefik"`)**:
+  - The chart automatically injects `traefik.ingress.kubernetes.io/service.serversscheme: "https"`.
+- **GKE Managed Ingress (`ingressClassName: "gce"`)**:
+  - Requires a `FrontendConfig` or `BackendConfig` to configure backend HTTPS protocol checks (`cloud.google.com/backend-config`).
+- **AWS Load Balancer Controller (`ingressClassName: "alb"`)**:
+  - Requires `alb.ingress.kubernetes.io/backend-protocol: "HTTPS"`.
+
+### 3.4 Host Tooling
+
+- **Required**: `kubectl`, `helm` (`v3.8+`), and standard shell utilities (`bash`, `openssl`).
+- **Optional**:
+  - `python3` with standard library (`urllib.parse`, `json`) when using `./charts/secure-mcp/scripts/helm-install.sh --from-env`.
+  - `cert-manager` (`v1.x`) if automating TLS certificate issuance via `cert-manager.io/v1`. On **GKE Autopilot**, install `cert-manager` via Helm setting `global.leaderElection.namespace=cert-manager`.
   - HashiCorp Vault Agent Injector webhook installed in the cluster if setting `credentials.vault.agentInject=true`.
 
 ---
@@ -168,6 +224,56 @@ flowchart LR
 ---
 
 ## 5. Installation & Credential Delivery Modes
+
+### Quick Start: Deploy in Under 2 Minutes
+
+Because Secure MCP strictly forbids default clear-text credentials, deploying to any Kubernetes cluster requires providing credentials for enabled components. You can achieve this in under 2 minutes using either of the two turnkey workflows below:
+
+#### Option 1: Turnkey Automatic Deployment (`helm-install.sh --from-env`)
+
+Streams 32-byte cryptographically secure random passwords over standard input (`helm -f -`) directly into the cluster, creating a self-contained, TLS-encrypted stack:
+
+```bash
+# 1. Deploy the chart to your cluster
+./charts/secure-mcp/scripts/helm-install.sh \
+  --from-env \
+  --release secure-mcp \
+  --namespace mcp-prod \
+  -- --create-namespace
+
+# 2. Forward port 8000
+kubectl -n mcp-prod port-forward svc/secure-mcp 8000:8000 &
+
+# 3. Test HTTPS endpoint with auto-generated Cluster CA
+kubectl -n mcp-prod get secret secure-mcp-ca-tls -o jsonpath='{.data.ca\.crt}' | base64 -d > /tmp/mcp-ca.crt
+curl --cacert /tmp/mcp-ca.crt https://localhost:8000/healthz
+```
+
+#### Option 2: Pre-Provisioned Secrets Bootstrapper (`bootstrap-secrets.sh`)
+
+Ideal for GitOps engines, CI/CD pipelines, or clusters where Secrets are decoupled from Helm releases:
+
+```bash
+# 1. Provision the 4 required credential Secrets and 6 TLS PKI Secrets into mcp-prod
+./charts/secure-mcp/scripts/bootstrap-secrets.sh \
+  --namespace mcp-prod \
+  --release secure-mcp
+
+# 2. Deploy the chart referencing those pre-existing Secrets
+helm upgrade --install secure-mcp ./charts/secure-mcp \
+  --namespace mcp-prod \
+  --set credentials.source=existingSecret \
+  --set observabilityCache.auth.existingSecret=mcp-obs-secret \
+  --set observabilityCache.auth.existingSecretPasswordKey=observability-cache-password \
+  --set rateLimitCache.auth.existingSecret=mcp-rl-secret \
+  --set rateLimitCache.auth.existingSecretPasswordKey=cache-password \
+  --set toolsDatabase.postgres.auth.existingSecret=mcp-pg-secret \
+  --set toolsDatabase.postgres.auth.existingSecretPasswordKey=postgres-password \
+  --set vault.auth.existingSecret=mcp-vault-secret \
+  --set vault.auth.existingSecretTokenKey=vault-token
+```
+
+---
 
 ### Using `scripts/helm-install.sh`
 
@@ -564,6 +670,152 @@ spec:
 ```
 ```bash
 kubectl apply -f root-sync.yaml
+```
+
+---
+
+### Mode 6: Cluster-Specific Deployment Recipes
+
+#### 6.1 Local Development Clusters (Kind, Minikube, k3s)
+
+For local development or testing with Minikube, Kind, k3s, or Docker Desktop:
+
+1. **Verify Default StorageClass**:
+   Local clusters usually provision storage automatically (`standard` on Kind/Minikube, `local-path` on k3s):
+   ```bash
+   kubectl get storageclass
+   ```
+2. **Deploy the Complete Stack**:
+   ```bash
+   ./charts/secure-mcp/scripts/helm-install.sh \
+     --from-env \
+     --release secure-mcp \
+     --namespace mcp-dev \
+     -- --create-namespace
+   ```
+3. **Verify Health via Port Forwarding**:
+   ```bash
+   # Forward port 8000
+   kubectl -n mcp-dev port-forward svc/secure-mcp 8000:8000 &
+
+   # Extract auto-generated Cluster CA certificate
+   kubectl -n mcp-dev get secret secure-mcp-ca-tls -o jsonpath='{.data.ca\.crt}' | base64 -d > /tmp/mcp-ca.crt
+
+   # Query healthz endpoint over HTTPS
+   curl --cacert /tmp/mcp-ca.crt https://localhost:8000/healthz
+   ```
+
+#### 6.2 Google Kubernetes Engine (GKE Autopilot & GKE Standard)
+
+##### Key GKE Autopilot Considerations:
+- **`cert-manager` on Autopilot**: GKE Autopilot Warden protects the `kube-system` namespace. If you install `cert-manager`, you **must** configure `global.leaderElection.namespace=cert-manager`. Do not use static `cert-manager.yaml` manifests that default to `kube-system`.
+- **Resource Requests and Limits**: On Autopilot, resource limits are automatically adjusted to match resource requests. The default chart values (`requests: 100m / 256Mi`) are compatible with Autopilot minimum container requirements.
+
+##### Installation Steps:
+```bash
+# 1. Connect to your GKE cluster
+gcloud container clusters get-credentials CLUSTER_NAME --region REGION --project PROJECT_ID
+
+# 2. (Optional) Install cert-manager with Autopilot compatibility
+helm upgrade --install cert-manager oci://quay.io/jetstack/charts/cert-manager \
+  --version v1.21.3 \
+  --namespace cert-manager \
+  --create-namespace \
+  --set crds.enabled=true \
+  --set global.leaderElection.namespace=cert-manager
+
+# 3. Deploy Secure MCP
+./charts/secure-mcp/scripts/helm-install.sh \
+  --from-env \
+  --release secure-mcp \
+  --namespace mcp-prod \
+  -- --create-namespace
+```
+
+##### GKE Ingress & BackendConfig (Cloud HTTP(S) Load Balancing):
+When using GKE Managed Ingress (`ingressClassName: "gce"`), create a `BackendConfig` to inform the Google Cloud Load Balancer that the pod communicates via HTTPS:
+```yaml
+apiVersion: cloud.google.com/v1
+kind: BackendConfig
+metadata:
+  name: secure-mcp-backend-config
+  namespace: mcp-prod
+spec:
+  healthCheck:
+    type: HTTPS
+    requestPath: /healthz
+    port: 8000
+```
+Annotate the `Service` in your values:
+```yaml
+service:
+  annotations:
+    cloud.google.com/backend-config: '{"default": "secure-mcp-backend-config"}'
+```
+
+#### 6.3 Amazon Elastic Kubernetes Service (AWS EKS)
+
+##### 1. Install AWS EBS CSI Driver
+AWS EKS clusters (Kubernetes 1.23+) do not include an in-tree volume provisioner. Install the AWS EBS CSI driver addon before deploying persistent storage:
+```bash
+aws eks create-addon \
+  --cluster-name <CLUSTER_NAME> \
+  --addon-name aws-ebs-csi-driver \
+  --service-account-role-arn arn:aws:iam::<ACCOUNT_ID>:role/AmazonEKS_EBS_CSI_DriverRole
+```
+
+##### 2. Deploy Secure MCP with `gp3` StorageClass
+```bash
+./charts/secure-mcp/scripts/helm-install.sh \
+  --from-env \
+  --release secure-mcp \
+  --namespace mcp-prod \
+  -- --create-namespace \
+  --set toolsDatabase.postgres.persistence.storageClass="gp3" \
+  --set rateLimitCache.persistence.storageClass="gp3" \
+  --set observabilityCache.persistence.storageClass="gp3" \
+  --set vault.persistence.storageClass="gp3"
+```
+
+##### 3. Expose via AWS Load Balancer Controller (ALB)
+```yaml
+ingress:
+  enabled: true
+  className: alb
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/backend-protocol: HTTPS
+    alb.ingress.kubernetes.io/healthcheck-path: /healthz
+    alb.ingress.kubernetes.io/healthcheck-protocol: HTTPS
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS": 443}]'
+```
+
+#### 6.4 Microsoft Azure Kubernetes Service (Azure AKS)
+
+##### 1. Storage Configuration
+Azure AKS automatically registers `managed-csi` (Azure Managed Disk) as the default `StorageClass`.
+
+##### 2. Deploy Secure MCP
+```bash
+./charts/secure-mcp/scripts/helm-install.sh \
+  --from-env \
+  --release secure-mcp \
+  --namespace mcp-prod \
+  -- --create-namespace \
+  --set toolsDatabase.postgres.persistence.storageClass="managed-csi"
+```
+
+##### 3. Workload Identity & Azure Key Vault
+If using Azure Key Vault via Secrets Store CSI Driver, pass the projected volume paths using `credentials.source=file` and `credentials.filePaths.*`:
+```bash
+helm upgrade --install secure-mcp ./charts/secure-mcp \
+  --namespace mcp-prod \
+  --set credentials.source=file \
+  --set credentials.filePaths.postgresPassword=/mnt/secrets-store/postgres-password \
+  --set credentials.filePaths.rateLimitCachePassword=/mnt/secrets-store/cache-password \
+  --set credentials.filePaths.observabilityCachePassword=/mnt/secrets-store/obs-password \
+  --set credentials.filePaths.vaultRootToken=/mnt/secrets-store/vault-token
 ```
 
 ---
