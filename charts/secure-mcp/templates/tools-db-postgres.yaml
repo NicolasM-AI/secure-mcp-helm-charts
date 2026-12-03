@@ -54,14 +54,59 @@ data:
 
     CREATE TABLE IF NOT EXISTS {{ $table }} (
       id SERIAL PRIMARY KEY,
-      name TEXT GENERATED ALWAYS AS (definition->'identity'->>'name') STORED UNIQUE,
       definition JSONB NOT NULL,
+      name TEXT GENERATED ALWAYS AS (definition->'identity'->>'name') STORED UNIQUE,
+      description TEXT GENERATED ALWAYS AS (definition->'identity'->>'description') STORED,
+      version TEXT GENERATED ALWAYS AS (definition->'identity'->>'version') STORED,
+      tags TEXT GENERATED ALWAYS AS (definition->'identity'->>'tags') STORED,
+      "group" TEXT GENERATED ALWAYS AS (definition->'identity'->>'group') STORED,
+      category TEXT GENERATED ALWAYS AS (definition->'identity'->>'category') STORED,
+      author TEXT GENERATED ALWAYS AS (definition->'identity'->>'author') STORED,
+      editor TEXT GENERATED ALWAYS AS (definition->'identity'->>'editor') STORED,
+      method TEXT GENERATED ALWAYS AS (UPPER(COALESCE(definition->'connection'->>'method', 'GET'))) STORED,
+      identity JSONB GENERATED ALWAYS AS (definition->'identity') STORED,
+      connection JSONB GENERATED ALWAYS AS (definition->'connection') STORED,
+      data JSONB GENERATED ALWAYS AS (definition->'data') STORED,
+      schema_control JSONB GENERATED ALWAYS AS (definition->'schema_control') STORED,
+      errors JSONB GENERATED ALWAYS AS (definition->'errors') STORED,
+      throttling JSONB GENERATED ALWAYS AS (definition->'throttling') STORED,
+      rate_limiting JSONB GENERATED ALWAYS AS (definition->'rate_limiting') STORED,
+      annotations JSONB GENERATED ALWAYS AS (definition->'annotations') STORED,
+      idempotency JSONB GENERATED ALWAYS AS (definition->'idempotency') STORED,
       {{- if $pg.pgvector.enabled }}
       {{ $vecCol }} vector({{ int $pg.pgvector.dimensions }}),
       {{- end }}
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    ALTER TABLE {{ $table }} ADD COLUMN IF NOT EXISTS name TEXT GENERATED ALWAYS AS (definition->'identity'->>'name') STORED;
+    ALTER TABLE {{ $table }} ADD COLUMN IF NOT EXISTS description TEXT GENERATED ALWAYS AS (definition->'identity'->>'description') STORED;
+    ALTER TABLE {{ $table }} ADD COLUMN IF NOT EXISTS version TEXT GENERATED ALWAYS AS (definition->'identity'->>'version') STORED;
+    ALTER TABLE {{ $table }} ADD COLUMN IF NOT EXISTS tags TEXT GENERATED ALWAYS AS (definition->'identity'->>'tags') STORED;
+    ALTER TABLE {{ $table }} ADD COLUMN IF NOT EXISTS "group" TEXT GENERATED ALWAYS AS (definition->'identity'->>'group') STORED;
+    ALTER TABLE {{ $table }} ADD COLUMN IF NOT EXISTS category TEXT GENERATED ALWAYS AS (definition->'identity'->>'category') STORED;
+    ALTER TABLE {{ $table }} ADD COLUMN IF NOT EXISTS author TEXT GENERATED ALWAYS AS (definition->'identity'->>'author') STORED;
+    ALTER TABLE {{ $table }} ADD COLUMN IF NOT EXISTS editor TEXT GENERATED ALWAYS AS (definition->'identity'->>'editor') STORED;
+    ALTER TABLE {{ $table }} ADD COLUMN IF NOT EXISTS method TEXT GENERATED ALWAYS AS (UPPER(COALESCE(definition->'connection'->>'method', 'GET'))) STORED;
+    ALTER TABLE {{ $table }} ADD COLUMN IF NOT EXISTS identity JSONB GENERATED ALWAYS AS (definition->'identity') STORED;
+    ALTER TABLE {{ $table }} ADD COLUMN IF NOT EXISTS connection JSONB GENERATED ALWAYS AS (definition->'connection') STORED;
+    ALTER TABLE {{ $table }} ADD COLUMN IF NOT EXISTS data JSONB GENERATED ALWAYS AS (definition->'data') STORED;
+    ALTER TABLE {{ $table }} ADD COLUMN IF NOT EXISTS schema_control JSONB GENERATED ALWAYS AS (definition->'schema_control') STORED;
+    ALTER TABLE {{ $table }} ADD COLUMN IF NOT EXISTS errors JSONB GENERATED ALWAYS AS (definition->'errors') STORED;
+    ALTER TABLE {{ $table }} ADD COLUMN IF NOT EXISTS throttling JSONB GENERATED ALWAYS AS (definition->'throttling') STORED;
+    ALTER TABLE {{ $table }} ADD COLUMN IF NOT EXISTS rate_limiting JSONB GENERATED ALWAYS AS (definition->'rate_limiting') STORED;
+    ALTER TABLE {{ $table }} ADD COLUMN IF NOT EXISTS annotations JSONB GENERATED ALWAYS AS (definition->'annotations') STORED;
+    ALTER TABLE {{ $table }} ADD COLUMN IF NOT EXISTS idempotency JSONB GENERATED ALWAYS AS (definition->'idempotency') STORED;
+
+    CREATE INDEX IF NOT EXISTS idx_{{ $table }}_name ON {{ $table }} (name);
+    CREATE INDEX IF NOT EXISTS idx_{{ $table }}_method ON {{ $table }} (method);
+    CREATE INDEX IF NOT EXISTS idx_{{ $table }}_tags ON {{ $table }} (tags);
+    CREATE INDEX IF NOT EXISTS idx_{{ $table }}_category ON {{ $table }} (category);
+    CREATE INDEX IF NOT EXISTS idx_{{ $table }}_group ON {{ $table }} ("group");
+    CREATE INDEX IF NOT EXISTS idx_{{ $table }}_author ON {{ $table }} (author);
+    CREATE INDEX IF NOT EXISTS idx_{{ $table }}_editor ON {{ $table }} (editor);
+    CREATE INDEX IF NOT EXISTS idx_{{ $table }}_version ON {{ $table }} (version);
 
     CREATE INDEX IF NOT EXISTS idx_{{ $table }}_definition_gin
       ON {{ $table }} USING GIN (definition);
