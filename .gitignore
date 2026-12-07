@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.tgz
+.pytest_cache/
+app-secret.yaml
+app-secrets.yaml
+
+*.key
+*.crt
+*.csr
+*.pem
+*.srl
